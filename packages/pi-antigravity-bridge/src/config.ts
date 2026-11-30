@@ -177,11 +177,21 @@ export interface AgyConfig {
 	 *  `codemode` (default 4000, matching Pi's `codemode.inlineBudget`).
 	 *  Env AGY_CODEMODE_INLINE_BUDGET wins over the file. */
 	codemodeInlineBudget: number;
+	/** Tools always left out of the inline `Nested tools:` budget (listed by
+	 *  name only; scripts use describeTool). Env AGY_CODEMODE_COLD_TOOLS. */
+	codemodeColdTools: string[];
+	/** Allow-list for pi's <available_skills> block sent to agy; others
+	 *  collapse to one names line. Unset = send all. Env AGY_SKILLS_ALLOW. */
+	skillsAllow?: string[];
 	/** Auto-rotate the bound agy conversation when an external context manager
 	 *  (e.g. billion-context-pi `compress` or transcript shrink) compresses Pi's
 	 *  history, keeping server-side context aligned with Pi's compacted view.
 	 *  Default true. Env AGY_ROTATE_ON_COMPRESSION wins over the file. */
 	rotateOnContextCompression: boolean;
+	/** Multiplier on the client-side transcript estimate used as the floor
+	 *  for reported context occupancy (agy never reports it). Calibrated
+	 *  ~1.5 against real Claude usage; 0 disables. Env AGY_CONTEXT_TOKEN_SCALE. */
+	contextTokenScale: number;
 	/** Extra pi tool names that get the long (120s) synchronous escalation
 	 *  window, in addition to delegation-shaped names (subagent_run,
 	 *  agent_spawn/agent_wait, *delegate*; issue #6). For custom tools that
@@ -261,7 +271,9 @@ const DEFAULTS: AgyConfig = {
 	codemodeDirectTools: ["ask_user_question"],
 	codemodePure: true,
 	codemodeInlineBudget: 4000,
+	codemodeColdTools: [],
 	rotateOnContextCompression: true,
+	contextTokenScale: 1.5,
 	digest: true,
 	systemPrompt: true,
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
@@ -517,10 +529,24 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		? Math.floor(parsedBudget)
 		: DEFAULTS.codemodeInlineBudget;
 
+	const nameList = (raw: unknown): string[] | undefined =>
+		raw === undefined || raw === null
+			? undefined
+			: (typeof raw === "string" ? raw.split(",") : Array.isArray(raw) ? raw : [])
+					.filter((s): s is string => typeof s === "string")
+					.map((s) => s.trim())
+					.filter((s) => s.length > 0)
+					.slice(0, 128);
+	const codemodeColdTools = nameList(process.env.AGY_CODEMODE_COLD_TOOLS ?? file.codemodeColdTools) ?? [];
+	const skillsAllow = nameList(process.env.AGY_SKILLS_ALLOW ?? file.skillsAllow);
+
 	const envRotateComp = process.env.AGY_ROTATE_ON_COMPRESSION;
 	const rotateOnContextCompression = envRotateComp !== undefined
 		? ["1", "true", "on"].includes(envRotateComp.toLowerCase())
 		: parseBoolish(file.rotateOnContextCompression, "rotateOnContextCompression", DEFAULTS.rotateOnContextCompression, parseWarnings);
+
+	const rawScale = Number(String(process.env.AGY_CONTEXT_TOKEN_SCALE ?? file.contextTokenScale ?? "").trim() || DEFAULTS.contextTokenScale);
+	const contextTokenScale = Number.isFinite(rawScale) && rawScale >= 0 && rawScale <= 10 ? rawScale : DEFAULTS.contextTokenScale;
 
 	// Extra long-window tool names for the bridge escalation (issue #6).
 	// Comma-separated in the env; junk entries and junk shapes are dropped,
@@ -609,7 +635,10 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		codemodeDirectTools,
 		codemodePure,
 		codemodeInlineBudget,
+		codemodeColdTools,
+		skillsAllow,
 		rotateOnContextCompression,
+		contextTokenScale,
 		escalateLongTools,
 		digest,
 		systemPrompt,

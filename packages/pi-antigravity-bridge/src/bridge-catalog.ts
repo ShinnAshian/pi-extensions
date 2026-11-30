@@ -124,6 +124,8 @@ export interface CodemodeCatalogOptions {
 	pure?: boolean;
 	/** Token budget for inline `Nested tools:` TS declarations inside `codemode`. */
 	inlineBudget?: number;
+	/** Tools kept out of the inline budget (listed by name only). */
+	coldTools?: readonly string[];
 	/** Full pool of Pi tools callable inside `codemode` scripts (defaults to `authorized`). */
 	nestedTools?: readonly BridgeToolInfo[];
 }
@@ -148,6 +150,7 @@ export function codemodeCatalog<T extends BridgeToolInfo>(
 				? buildCodemodeBridgeDescription(t.description ?? t.name, nestedSource, {
 						inlineBudget: opts.inlineBudget,
 						excludeNames: directSet,
+						coldNames: new Set(opts.coldTools ?? []),
 					})
 				: (t.description ?? t.name);
 		direct.push({

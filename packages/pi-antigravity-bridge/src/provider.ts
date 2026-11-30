@@ -37,11 +37,13 @@ import type { DriverActivity, TurnDriver, TurnHandle } from "./driver-types.js";
 import { looksBackgroundNativeCall } from "./background-watch.js";
 import { SubagentRoster } from "./subagent-roster.js";
 import { clampOverflowUsage, toPiUsage } from "./stream-events.js";
+import { applyContextFloor, estimateContextTokens } from "./context-estimate.js";
+import { filterAvailableSkills, textHash } from "./sys-prompt.js";
 import { mapAgyToolToNative } from "./native-tools.js";
 import { toAgyEffort, type AgyModelEntry } from "./models.js";
 import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js";
 import { SessionStore, type AgySession } from "./sessions.js";
-import { detectQuotaNotice, quotaErrorMessage, type QuotaNotice } from "./quota-notice.js";
+import { detectQuotaNotice, quotaErrorMessage, QUOTA_FALSE_ALARM_MESSAGE, type QuotaNotice } from "./quota-notice.js";
 import { redactText } from "./redact.js";
 import { loadConfig } from "./config.js";
 import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-gate.js";
@@ -87,6 +89,16 @@ export function _resetObservationalMemoryWarnedForTesting(): void {
  *  staging (one dir per body) keeps sibling conversations from overwriting
  *  each other's files. */
 const stagedAgentByConversation = new Map<string, string>();
+/** Session key -> hash of the system prompt last shipped to its bound agy
+ *  conversation. On globalThis so /reload keeps it; empty after a pi restart,
+ *  which costs one resend on a resumed session. */
+const sentSysHash: Map<string, string> = ((globalThis as Record<string, unknown>).__agyBridgeSentSysHash ??= new Map<string, string>()) as Map<string, string>;
+
+function agySystemPrompt(messages: Parameters<typeof getCurrentSystemPrompt>[0], config: { systemPrompt: unknown; skillsAllow?: string[] }): string | undefined {
+	if (!config.systemPrompt) return undefined;
+	const raw = getCurrentSystemPrompt(messages);
+	return raw ? filterAvailableSkills(raw, config.skillsAllow) : undefined;
+}
 
 /** Per-session mid-park steering cursor: the context length the current turn
  *  was dispatched with, and the transcript index past the last steer actually
@@ -293,6 +305,19 @@ export function buildCodemodePriorityNote(opts?: { pure?: boolean; directTools?:
 export const ACP_TOOL_NOTE =
 	"[ACP note: the Pi Bridge tools (read, ls, grep, find, edit, write, bash) are in your tool list; call them directly. For anything that may run longer than a minute use the Pi Bridge bash tool, never native run_command or execute: a silent native command running longer than five minutes is killed and its result is lost. Bridge bash calls are safe over long waits: the bridge answers STILL RUNNING with a callId and polling delivers the result even after many minutes. Keep native commands for short tasks only.]";
 
+const PI_BASE_INSTRUCTIONS_RE =
+	/(?:^|\n)You are a coding assistant running inside pi[^\n]*(?:\n+<tools>[\s\S]*?<\/tools>)?(?:\n+<rules>[\s\S]*?<\/rules>)?(?:\n+<docs>[\s\S]*?<\/docs>)?(?=\n|$)/;
+
+/** Strip Pi's built-in harness boilerplate (intro line + <tools>/<rules>/<docs>)
+ *  when bridging to agy: tool schemas already arrive via MCP and harness docs
+ *  bloat non-Pi-dev turns. Keeps extensions, APPEND_SYSTEM.md, AGENTS.md, skills. */
+export function stripPiBaseInstructions(systemPrompt: string): string {
+	return systemPrompt
+		.replace(PI_BASE_INSTRUCTIONS_RE, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+}
+
 export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
@@ -301,7 +326,9 @@ export function buildFullPrompt(
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
-		parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${systemPrompt}\n\n${toolNotes(options)}\n\n${SYSTEM_PROMPT_END}`);
+		const cleaned = stripPiBaseInstructions(systemPrompt);
+		const body = cleaned ? `${cleaned}\n\n${toolNotes(options)}` : toolNotes(options);
+		parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${body}\n\n${SYSTEM_PROMPT_END}`);
 	}
 	if (digest) {
 		parts.push(`${DIGEST_PREAMBLE}\n\n${digest}`);
@@ -747,6 +774,8 @@ export interface BlockState {
 	textIdx: number | null;
 	thinkingIdx: number | null;
 	started: boolean;
+	/** Minimum usage.totalTokens (estimated pi transcript size). */
+	contextFloor?: number;
 }
 
 export interface NativeDisplayEvent {
@@ -818,7 +847,8 @@ export interface StreamSimpleDeps {
 	onQuotaExhausted?: (
 		notice: QuotaNotice,
 		sessionKey: string,
-	) => Promise<{ rotated: boolean; from?: string; to?: string; email?: string }>;
+		modelId?: string,
+	) => Promise<{ rotated: boolean; from?: string; to?: string; email?: string; falseAlarm?: boolean }>;
 	/** Daily file log sink (src/daily-log.ts). Records pre-dispatch turn
 	 *  errors that never create a driver turn (and so never reach onTurnEnd). */
 	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void;
@@ -1736,6 +1766,7 @@ function emitToolUse(
 	const contentIndex = partial.content.length - 1;
 	stream.push({ type: "toolcall_start", contentIndex, partial });
 	stream.push({ type: "toolcall_end", contentIndex, toolCall, partial });
+	applyContextFloor(partial.usage, blocks.contextFloor);
 	partial.stopReason = "toolUse";
 	stream.push({ type: "done", reason: "toolUse", message: partial });
 	stream.end();
@@ -1937,6 +1968,7 @@ async function runTurnDriver(
 		!ephemeral && !existing?.conversationId && Boolean(deps.pendingCompactionHandoff?.has(key));
 	const messageCount = context.messages.length;
 	const config = loadConfig();
+	if (!ephemeral) blocks.contextFloor = estimateContextTokens(context, config.contextTokenScale);
 	// Settle bookkeeping shared by both store.set paths: the boundary
 	// fingerprint validates next turn's delta window, and the compaction
 	// index suppresses summary re-injection once this turn delivered it.
@@ -2308,8 +2340,14 @@ async function runTurnDriver(
 			} else if (turn.plan.kind !== "rebuild") {
 				handoffRuntime?.rebuildStreak.delete(key);
 			}
-			const gateOpen = Boolean(config.systemPrompt) && turn.freshConversation;
-			const sys = gateOpen ? getCurrentSystemPrompt(context.messages) || undefined : undefined;
+			// G10 + resend: fresh conversations, or a bound one whose system
+			// prompt changed since it was last shipped (e.g. /reload after
+			// editing APPEND_SYSTEM.md).
+			const syncSys = agySystemPrompt(context.messages, config);
+			const syncSysStale = !turn.freshConversation && !!syncSys && sentSysHash.get(key) !== textHash(syncSys);
+			const sys = syncSys && (turn.freshConversation || syncSysStale) ? syncSys : undefined;
+			if (sys) sentSysHash.set(key, textHash(sys));
+			if (syncSysStale) deps.log?.("sys-prompt-resend", { key }, "info");
 			const syncImages = [...images, ...late.flatMap((l) => l.images ?? [])];
 			try {
 				// inputFor hard-fails past the outbound frame budget and the
@@ -2347,7 +2385,7 @@ async function runTurnDriver(
 						// history to a fresh conversation; the gate re-opens there.
 						const fresh = turn.loadFailed({
 							prompt:
-								buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", promptOpts) +
+								buildFullPrompt(agySystemPrompt(context.messages, config), "", userPrompt ?? "", promptOpts) +
 								stageImageNote(syncImages),
 							images: syncImages,
 						});
@@ -2450,16 +2488,22 @@ async function runTurnDriver(
 		// (issue #2, probed 2026-09-30), and the block routinely crossed it.
 		// ACP keeps the inline block (JSON-RPC transport; --agent is a CLI
 		// feature). A user-configured agent always wins: never clobber it.
-		const gateOpen = config.systemPrompt && !existing?.conversationId;
-		const rawSysPrompt = gateOpen ? getCurrentSystemPrompt(context.messages) || undefined : undefined;
+		// ACP bound conversations also get one resend when the prompt changed
+		// (stream-json stages an agent file per fresh conversation only).
+		const curSys = agySystemPrompt(context.messages, config);
+		const sysStale = deps.engine === "acp" && !!existing?.conversationId && !!curSys && sentSysHash.get(key) !== textHash(curSys);
+		const rawSysPrompt = curSys && (!existing?.conversationId || sysStale) ? curSys : undefined;
+		if (rawSysPrompt) sentSysHash.set(key, textHash(rawSysPrompt));
+		if (sysStale) deps.log?.("sys-prompt-resend", { key }, "info");
 		let sysPrompt = rawSysPrompt;
 		let agent = config.agent;
 		if (deps.engine !== "acp") {
 			if (rawSysPrompt && !config.agent) {
+				const cleanedSys = stripPiBaseInstructions(rawSysPrompt);
 				const stagedName = stageSyspromptAgent(
 					[
 						SYSTEM_PROMPT_PREAMBLE,
-						rawSysPrompt,
+						...(cleanedSys ? [cleanedSys] : []),
 						toolNotes({ codemodeOnly: codemodeNote, codemodePure: config.codemodePure, directTools: config.codemodeDirectTools, acpToolsDirect }),
 					].join("\n\n"),
 				);
@@ -2498,9 +2542,7 @@ async function runTurnDriver(
 		const acpFallback =
 			!syncTurn && deps.engine === "acp" && requestConversation && !resume && late.length === 0
 				? (() => {
-						const fbSys = config.systemPrompt
-							? getCurrentSystemPrompt(context.messages) || undefined
-							: undefined;
+						const fbSys = agySystemPrompt(context.messages, config);
 						const freshDigest = wantDigest
 							? buildContextDigestResult(context.messages, 0, {
 									bound: false,
@@ -2703,8 +2745,15 @@ async function runTurnDriver(
 			let msg = quotaErrorMessage(quota);
 			if (deps.onQuotaExhausted) {
 				try {
-					const rot = await deps.onQuotaExhausted(quota, key);
-					if (rot.rotated && rot.to) {
+					const rot = await deps.onQuotaExhausted(quota, key, model.id);
+					if (rot.falseAlarm) {
+						// /usage shows quota left: the notice stands in for an
+						// upstream rejection, most likely an oversized server-side
+						// conversation. Drop the binding so the retry starts fresh.
+						store.delete(key);
+						if (outcome.conversationId) stagedAgentByConversation.delete(outcome.conversationId);
+						msg = QUOTA_FALSE_ALARM_MESSAGE;
+					} else if (rot.rotated && rot.to) {
 						store.delete(key);
 						if (outcome.conversationId) stagedAgentByConversation.delete(outcome.conversationId);
 						const who = rot.email ? `${rot.to} (${rot.email})` : rot.to;
@@ -3139,6 +3188,7 @@ function finalize(
 	closeText(stream, b);
 	closeThinking(stream, b);
 	if (reason === "stop") {
+		applyContextFloor(b.partial.usage, b.contextFloor);
 		b.partial.stopReason = "stop";
 		stream.push({ type: "done", reason: "stop", message: b.partial });
 	} else {

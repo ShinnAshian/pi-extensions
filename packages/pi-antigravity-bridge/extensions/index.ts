@@ -77,6 +77,7 @@ import { formatSubagentRoster, SubagentRoster } from "../src/subagent-roster.js"
 import { spawn } from "node:child_process";
 import {
 	fetchAgyQuota,
+	quotaRemainingForModel,
 	formatAgyQuotaReport,
 	formatQuotaInlineSummary,
 	showQuotaModal,
@@ -806,7 +807,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const handleQuotaRotation = async (
 		notice: QuotaNotice,
 		_sessionKey?: string,
-	): Promise<{ rotated: boolean; from?: string; to?: string; email?: string }> => {
+		modelId?: string,
+	): Promise<{ rotated: boolean; from?: string; to?: string; email?: string; falseAlarm?: boolean }> => {
+		// Cross-check the notice against /usage before burning a cooldown: agy
+		// has emitted the quota notice while the model's windows still had
+		// quota left (oversized server-side conversation). Rotating then puts
+		// every account in a bogus multi-day cooldown.
+		if (modelId) {
+			const report = await fetchAgyQuota(resolveAgyBinary()).catch(() => undefined);
+			if (report && quotaRemainingForModel(report, modelId) === true) {
+				fileLog.log("quota-notice-false-alarm", { model: modelId, resetsIn: notice.resetsIn ?? null }, "warn");
+				return { rotated: false, falseAlarm: true };
+			}
+		}
 		if (!loadConfig().autoRotateAccounts) return { rotated: false };
 		const rot = await rotateAccountOnQuota({ resetsIn: notice.resetsIn });
 		if (rot.rotated && rot.to) {
@@ -1174,6 +1187,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				directTools: cfg.codemodeDirectTools,
 				pure: cfg.codemodePure,
 				inlineBudget: cfg.codemodeInlineBudget,
+				coldTools: cfg.codemodeColdTools,
 				nestedTools: codemodeNestedTools(pi.getAllTools(), pi.getActiveTools(), hiddenBridgeTools),
 			});
 			return cat.direct.length > 0 ? cat : null;

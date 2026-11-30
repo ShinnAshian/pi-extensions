@@ -216,6 +216,16 @@ export function bucketShortLabel(bucket: AgyQuotaBucket): string {
 	return dialogText(bucket.name);
 }
 
+/** Whether the quota group serving `modelId` still has every window above
+ *  zero (Gemini models → the Gemini group, others → the non-Gemini group).
+ *  Undefined when no group matches. Used to expose a quota notice that is
+ *  not a real quota hit (issue: oversized conversations surface as one). */
+export function quotaRemainingForModel(report: AgyQuotaReport, modelId: string): boolean | undefined {
+	const gemini = /gemini/i.test(modelId);
+	const group = report.groups.find((g) => /gemini/i.test(g.name) === gemini && g.buckets.length > 0);
+	return group ? group.buckets.every((b) => b.remainingFraction > 0) : undefined;
+}
+
 /** Compact inline summary for the `/agy` settings row (`Gemini 74%/86% · Claude/GPT 100%`). */
 export function formatQuotaInlineSummary(
 	report: AgyQuotaReport,

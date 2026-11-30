@@ -18,6 +18,7 @@ import {
 	TOOL_PRIORITY_NOTE,
 	ToolRoundTrips,
 	buildFullPrompt,
+	stripPiBaseInstructions,
 	createStreamSimple,
 } from "../src/provider.js";
 import { resetSyspromptAgentForTests } from "../src/sysprompt-agent.js";
@@ -378,4 +379,27 @@ test("codemode note rides the gate only when requested", () => {
 	assert.ok(cm.indexOf("[Tool priority (codemode):") < cm.indexOf(SYSTEM_PROMPT_END), "it stays inside the delimited block");
 	// No system prompt, no note either (same gate as the priority note).
 	assert.equal(buildFullPrompt(undefined, "", "hello", { codemodeOnly: true }).includes("[Tool priority (codemode):"), false);
+});
+
+test("stripPiBaseInstructions removes Pi harness boilerplate while keeping user/extension sections", () => {
+	const full = [
+		"PONYTAIL MODE ACTIVE.",
+		"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files.",
+		"<tools>\n- codemode: Run JS\n</tools>",
+		"<rules>\n- Use ask_user_question\n</rules>",
+		"<docs>\n- README.md\n</docs>",
+		"<addendum>\n<rules>keep user rules</rules>\n</addendum>",
+	].join("\n\n");
+	const out = stripPiBaseInstructions(full);
+	assert.ok(out.includes("PONYTAIL MODE ACTIVE."));
+	assert.ok(out.includes("<addendum>\n<rules>keep user rules</rules>\n</addendum>"));
+	assert.equal(out.includes("coding assistant running inside pi"), false);
+	assert.equal(out.includes("<tools>"), false);
+	assert.equal(out.includes("<docs>"), false);
+
+	// buildFullPrompt applies stripping automatically and still emits toolNotes if only boilerplate existed
+	const onlyBase = "You are a coding assistant running inside pi.\n\n<tools>\n- read\n</tools>";
+	const built = buildFullPrompt(onlyBase, "", "hi", { codemodeOnly: true });
+	assert.equal(built.includes("<tools>"), false);
+	assert.ok(built.includes("[Tool priority (codemode):"));
 });

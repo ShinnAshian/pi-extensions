@@ -142,6 +142,8 @@ export interface CodemodeDescriptionOptions {
 	inlineBudget?: number;
 	/** Tool names to exclude from nested listing (e.g. codemode itself, direct tools). */
 	excludeNames?: ReadonlySet<string>;
+	/** Tool names never inlined; they land in the Unlisted line. */
+	coldNames?: ReadonlySet<string>;
 }
 
 /** Enrich codemode's base description with inline TypeScript declarations for
@@ -181,7 +183,11 @@ export function buildCodemodeBridgeDescription(
 		a.namespace === undefined ? -1 : b.namespace === undefined ? 1 : a.namespace.name.localeCompare(b.namespace.name),
 	);
 	const budget = opts.inlineBudget ?? DEFAULT_INLINE_BUDGET;
-	const shown = selectWithinBudget(ordered, budget);
+	const cold = opts.coldNames;
+	const shown = selectWithinBudget(
+		cold?.size ? ordered.map((g) => ({ ...g, entries: g.entries.filter((e) => !cold.has(e.name)) })) : ordered,
+		budget,
+	);
 
 	const blocks: string[] = ["Nested tools:"];
 	const unlisted: string[] = [];

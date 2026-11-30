@@ -33,6 +33,11 @@ export function detectQuotaNotice(response: string): QuotaNotice | undefined {
 	return resetsIn ? { resetsIn } : {};
 }
 
+/** Notice contradicted by /usage (quota left): the upstream most likely
+ *  rejected an oversized conversation. Keeps the retryable marker. */
+export const QUOTA_FALSE_ALARM_MESSAGE =
+	"agy rate limit notice, but /usage still shows quota for this model: the agy conversation was most likely too large for the upstream model. The conversation binding was cleared; retry to continue in a fresh conversation (run /compact first if the session is large).";
+
 /** Retryable-classified pi errorMessage for a detected notice. */
 export function quotaErrorMessage(notice: QuotaNotice): string {
 	const reset = notice.resetsIn ? `; resets in ${notice.resetsIn}` : "";
