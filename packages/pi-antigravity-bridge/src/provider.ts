@@ -46,7 +46,7 @@ import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js"
 import { SessionStore, type AgySession } from "./sessions.js";
 import { detectQuotaNotice, quotaErrorMessage, QUOTA_FALSE_ALARM_MESSAGE, type QuotaNotice } from "./quota-notice.js";
 import { redactText } from "./redact.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, type HandoffMode } from "./config.js";
 import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-gate.js";
 import type { ApprovalDecision, ApprovalPayload, ApprovalParkApi } from "./mcp-server.js";
 import path from "node:path";
@@ -397,7 +397,7 @@ const COMPRESS_SUMMARY_CAP = 6000;
 
 /** Format a billion-context-pi `compress` tool call without losing its summary
  *  body under TOOL_CALL_ARGS_CAP when seeding a freshly rotated conversation. */
-function renderCompressToolCall(args: unknown): string | null {
+function renderCompressToolCall(args: unknown, full = false): string | null {
 	if (!args || typeof args !== "object") return null;
 	const content = (args as { content?: unknown }).content;
 	if (!Array.isArray(content) || content.length === 0) return null;
@@ -408,7 +408,7 @@ function renderCompressToolCall(args: unknown): string | null {
 		if (typeof entry.summary !== "string" || !entry.summary.trim()) continue;
 		const range = [entry.startId, entry.endId].filter((v): v is string => typeof v === "string" && v.length > 0).join("-");
 		const topic = typeof entry.topic === "string" && entry.topic.trim() ? `: ${entry.topic.trim()}` : "";
-		const body = entry.summary.length > COMPRESS_SUMMARY_CAP
+		const body = !full && entry.summary.length > COMPRESS_SUMMARY_CAP
 			? `${entry.summary.slice(0, COMPRESS_SUMMARY_CAP)}\n[truncated]`
 			: entry.summary;
 		blocks.push(`[compressed history summary${range ? ` (${range}${topic})` : topic ? ` (${topic.slice(2)})` : ""}]\n${redactText(body)}`);
@@ -416,14 +416,14 @@ function renderCompressToolCall(args: unknown): string | null {
 	return blocks.length > 0 ? blocks.join("\n\n") : null;
 }
 
-function renderToolCalls(content: unknown): string {
+function renderToolCalls(content: unknown, full = false): string {
 	if (!Array.isArray(content)) return "";
 	const lines: string[] = [];
 	for (const b of content) {
 		if (typeof b !== "object" || b === null || (b as { type?: string }).type !== "toolCall") continue;
 		const { name, arguments: args } = b as { name?: string; arguments?: unknown };
 		if (name === "compress") {
-			const rendered = renderCompressToolCall(args);
+			const rendered = renderCompressToolCall(args, full);
 			if (rendered) {
 				lines.push(rendered);
 				continue;
@@ -432,7 +432,7 @@ function renderToolCalls(content: unknown): string {
 		if (name === "codemode" && args && typeof args === "object") {
 			const code = (args as { code?: unknown }).code;
 			if (typeof code === "string" && code.includes("tools.compress(")) {
-				const clipped = code.length > COMPRESS_SUMMARY_CAP ? `${code.slice(0, COMPRESS_SUMMARY_CAP)}…` : code;
+				const clipped = !full && code.length > COMPRESS_SUMMARY_CAP ? `${code.slice(0, COMPRESS_SUMMARY_CAP)}…` : code;
 				lines.push(`[tool call: codemode (includes compress)]\n${redactText(clipped)}`);
 				continue;
 			}
@@ -443,7 +443,7 @@ function renderToolCalls(content: unknown): string {
 		} catch {
 			argsText = "(unserializable args)";
 		}
-		if (argsText.length > TOOL_CALL_ARGS_CAP) argsText = `${argsText.slice(0, TOOL_CALL_ARGS_CAP)}…`;
+		if (!full && argsText.length > TOOL_CALL_ARGS_CAP) argsText = `${argsText.slice(0, TOOL_CALL_ARGS_CAP)}…`;
 		lines.push(`[tool call: ${name ?? "?"}(${redactText(argsText)})]`);
 	}
 	return lines.join("\n");
@@ -478,6 +478,9 @@ export interface DigestOptions {
 	 *  length-1 (reserve the last message as the prompt), or length when
 	 *  includeLast is set. */
 	end?: number;
+	/** Full handoff mode: preserve full tool call arguments and tool results
+	 *  without per-entry head/tail truncation. */
+	full?: boolean;
 }
 
 /** Soft cap on the digest body when no tighter budget applies. */
@@ -489,6 +492,11 @@ const DIGEST_MAX_CHARS = 8000;
  *  and shrinks the newest-first partial-render hole. stream-json keeps
  *  DIGEST_MAX_CHARS: its digest rides inline under the prompt byte cap. */
 const ACP_DIGEST_MAX_CHARS = 24_000;
+
+/** ACP full-handoff cap: holds >200k tokens of English/code or CJK while
+ *  staying strictly under ACP's 3 MiB outbound frame safety ceiling even for
+ *  3-byte UTF-8 text (900k chars <= 2.7 MB). */
+export const ACP_FULL_HANDOFF_MAX_CHARS = 900_000;
 
 /** stream-json single-prompt silent-drop cap (issue #2, probed 2026-09-30):
  *  the CLI drops any prompt past ~25KB with SUCCESS and an empty response,
@@ -503,8 +511,8 @@ export const STREAM_JSON_PROMPT_MARGIN = 4_096;
 	the silent-drop budget alongside the user's own prompt bytes. Returns
 	null when the budget is already exhausted (ship nothing rather than a
 	digest that would push the turn over the drop cap). */
-export function digestMaxCharsForEngine(engine: string, promptLength: number): number | null {
-	if (engine === "acp") return ACP_DIGEST_MAX_CHARS;
+export function digestMaxCharsForEngine(engine: string, promptLength: number, handoff?: HandoffMode): number | null {
+	if (engine === "acp") return handoff === "full" ? ACP_FULL_HANDOFF_MAX_CHARS : ACP_DIGEST_MAX_CHARS;
 	const budget = STREAM_JSON_PROMPT_CAP - promptLength - STREAM_JSON_PROMPT_MARGIN;
 	return budget > 0 ? Math.min(DIGEST_MAX_CHARS, budget) : null;
 }
@@ -627,7 +635,7 @@ export function buildContextDigestResult(
 		const m = messages[i];
 		if (m.role === "assistant") {
 			if (opts.bound !== false && m.provider === own) continue; // our own turn: already in agy's DB
-			const t = [blocksToText(m.content).trim(), renderToolCalls(m.content)].filter(Boolean).join("\n");
+			const t = [blocksToText(m.content).trim(), renderToolCalls(m.content, opts.full)].filter(Boolean).join("\n");
 			if (!t) continue;
 			deltaParts.push(`[assistant turn from ${m.provider}]\n${t}`);
 			partIdx.push(i);
@@ -639,8 +647,9 @@ export function buildContextDigestResult(
 			partIdx.push(i);
 		} else if (m.role === "toolResult") {
 			const t = blocksToText(m.content).trim();
+			const body = opts.full ? (t || "(no text output)") : capToolResultBody(t);
 			deltaParts.push(
-				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${capToolResultBody(t)}`,
+				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${body}`,
 			);
 			partIdx.push(i);
 		}
@@ -2470,8 +2479,9 @@ async function runTurnDriver(
 		// A truncated run ships alone: the digest budget is spent, and a
 		// marker-only digest beside a sliced prompt is noise that also breaks
 		// agy's server-side prompt cache.
-		const wantDigest = (config.digest || compactionHandoff || compactionResume) && !runTruncated;
-		const maxChars = digestMaxCharsForEngine(engine, promptBytes);
+		const fullHandoff = config.handoff === "full" && engine === "acp";
+		const wantDigest = (config.digest || fullHandoff || compactionHandoff || compactionResume) && !runTruncated;
+		const maxChars = digestMaxCharsForEngine(engine, promptBytes, config.handoff);
 		// A late delivery into a conversation agy already holds stays digest-less
 		// (the digest would re-send context agy has); into a fresh conversation
 		// (post-preempt rotation, #33) the late prompt is the FIRST thing agy
@@ -2486,6 +2496,7 @@ async function runTurnDriver(
 						maxChars,
 						end: run.runStart,
 						includeLast: compactionResume,
+						full: fullHandoff,
 					})
 				: undefined;
 		const digest = digestRes?.text ?? "";

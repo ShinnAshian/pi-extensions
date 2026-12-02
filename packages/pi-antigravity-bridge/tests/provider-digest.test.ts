@@ -371,3 +371,37 @@ test("digest result: bound-mode skips do not move deliveredFrom", () => {
 	const r = buildContextDigestResult(msgs, 0, { bound: true, maxChars: 8000 });
 	assert.equal(r.deliveredFrom, 0);
 });
+
+test("full handoff mode: ACP budget expands and preserves full tool args and results", () => {
+	assert.equal(digestMaxCharsForEngine("acp", 0, "full"), 900_000);
+	assert.equal(digestMaxCharsForEngine("acp", 0, "digest"), 24_000);
+	assert.ok((digestMaxCharsForEngine("stream-json", 0, "full") ?? 0) <= 8000);
+	const longArg = "A".repeat(600);
+	const longOut = "B".repeat(3000);
+	const msgs: Message[] = [
+		user("go"),
+		{
+			role: "assistant",
+			provider: "antigravity",
+			content: [{ type: "toolCall", id: "t1", name: "codemode", arguments: { code: longArg } }],
+			timestamp: 2,
+		} as unknown as Message,
+		{
+			role: "toolResult",
+			toolCallId: "t1",
+			toolName: "codemode",
+			content: [{ type: "text", text: longOut }],
+			isError: false,
+			timestamp: 3,
+		} as unknown as Message,
+		user("next"),
+	];
+	const compact = buildContextDigestResult(msgs, 0, { bound: false, maxChars: 24_000 });
+	assert.ok(!compact.text.includes(longArg), "digest mode caps tool call args");
+	assert.ok(compact.text.includes("chars elided"), "digest mode elides long tool results");
+
+	const full = buildContextDigestResult(msgs, 0, { bound: false, maxChars: 900_000, full: true });
+	assert.ok(full.text.includes(longArg), "full mode preserves full tool call args");
+	assert.ok(full.text.includes(longOut), "full mode preserves full tool results");
+	assert.ok(!full.text.includes("chars elided"), "full mode does not elide tool results");
+});

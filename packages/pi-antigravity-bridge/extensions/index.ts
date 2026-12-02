@@ -71,7 +71,7 @@ import { agyAuthenticationMessage } from "../src/agy-install.js";
 import { createAgySetupOffer } from "../src/agy-setup.js";
 import { ensureQueuedMessagesDefaults } from "../src/queued-messages.js";
 import type { TurnDriver, TurnOutcome } from "../src/driver-types.js";
-import { configPath, configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyMode, type BridgeTools, type Engine, type ThinkingTier } from "../src/config.js";
+import { configPath, configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyConfig, type AgyMode, type BridgeTools, type Engine, type HandoffMode, type ThinkingTier } from "../src/config.js";
 import { agyMissingMessage, ENGINE_SETTINGS_ROW_ID, engineSettingsRow, isAgyInstalled, savedEngineMessage, shouldOfferEnginePicker, showEnginePicker } from "../src/engine-picker.js";
 import { agyVersionVerdict, agyUpdateMessage, checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_ACP_VERSION, MIN_AGY_VERSION, MIN_GEMINI_DIR_VERSION, probeGeminiDirFlag, resolveStreamHomeMode } from "../src/agy-version.js";
 import { isValidAgyAgentName, listAgyAgents } from "../src/agents.js";
@@ -839,9 +839,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// digest re-delivers pi-side context into it. UI only.
 	pi.on("model_select", (event, ctx) => {
 		try {
+			const cfg = loadConfig();
 			const msg = handoffToast({
 				api: event.model?.api,
-				digestEnabled: loadConfig().digest,
+				digestEnabled: cfg.digest || cfg.handoff === "full" || cfg.handoff === "sync",
 				source: event.source,
 				bound: (() => {
 					// Shape-cast as in the session_compact handler above: tolerate pi
@@ -1605,10 +1606,23 @@ interface PendingConfig {
 	askTool?: boolean;
 	webTools?: boolean;
 	bridgeTools?: BridgeTools;
+	handoff?: HandoffMode;
 	digest?: boolean;
 	systemPrompt?: boolean;
 	autoRotateAccounts?: boolean;
 	acp?: Partial<AcpConfig>;
+}
+
+type HandoffUiMode = HandoffMode | "off";
+
+function handoffUiMode(config: Pick<AgyConfig, "digest" | "handoff">): HandoffUiMode {
+	if (config.handoff === "sync") return "sync";
+	if (config.handoff === "full") return "full";
+	return config.digest ? "digest" : "off";
+}
+
+function handoffPatch(mode: HandoffUiMode): { digest: boolean; handoff: HandoffMode } {
+	return mode === "off" ? { digest: false, handoff: "digest" } : { digest: true, handoff: mode };
 }
 
 function settingsRows(ctx: AgyCommandCtx): string[] {
@@ -1641,7 +1655,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("AskAntigravity thinking:", config.defaultThinking),
 		row("bridge tools:", config.bridgeTools),
 		row("lean agent:", config.engine === "acp" ? (config.acp.leanAgent ? "on (restart applies to flip)" : "off") : "off (ACP engine only)"),
-		row("digest:", config.digest ? "on" : "off"),
+		row("handoff:", handoffUiMode(config)),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
 		// issue #23: unparseable hand-edited values must not fail silently.
 		...(config.parseWarnings ?? []).map((w, i) => row(i === 0 ? "config warnings:" : "", w)),
@@ -1659,7 +1673,7 @@ function statusText(ctx: AgyCommandCtx): string {
 		`  sessions:      ${ctx.store.size} bound`,
 		`  config:        ${configPath()}`,
 		"",
-		"Subcommands: /agy auth, /agy auth-manual, /agy accounts [list|save [name]|use <name>|login [name]|remove <name>|auto on|off], /agy image [on|off|<prompt>], /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high|xhigh, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|codemode|none, /agy lean on|off, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
+		"Subcommands: /agy auth, /agy auth-manual, /agy accounts [list|save [name]|use <name>|login [name]|remove <name>|auto on|off], /agy image [on|off|<prompt>], /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high|xhigh, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|codemode|none, /agy lean on|off, /agy tools [hide|show <name>|reset], /agy web on|off, /agy handoff digest|full|sync|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
 	].join("\n");
 }
 
@@ -1667,7 +1681,7 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor, accounts, image, settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|accounts [list|save|use|login|remove|auto]|image [on|off|<prompt>]|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|lean on|off|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
+			"Antigravity provider: doctor, accounts, image, settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|accounts [list|save|use|login|remove|auto]|image [on|off|<prompt>]|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|lean on|off|tools [hide|show <name>|reset]|web on|off|handoff digest|full|sync|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
 		handler: async function agyHandler(args: string, cmdCtx: ExtensionCommandContext): Promise<void> {
 			const ui = cmdCtx.ui;
 			if (ui) ctx.setActiveUi(ui);
@@ -2339,17 +2353,20 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				ui?.notify("usage: /agy accounts [list|save [name]|use <name>|login [name]|remove <name>|auto on|off]", "warning");
 				return;
 			}
-			if (sub === "digest") {
-				if (val === "on" || val === "off") {
-					const next = saveConfig({ digest: val === "on" });
-					ui?.notify(
-						next.digest
-							? "digest on. pi-side context ships when the delta is non-empty (fresh-conversation handoff, other-provider turns, pi-side tool runs, compaction summaries), each piece once. Pure antigravity sessions keep byte-stable prompts."
-							: "digest off. agy prompts contain only your message; a conversation opened mid-session starts without prior pi-side context.",
-						"info",
-					);
+			if (sub === "handoff" || sub === "digest") {
+				const normalized = val === "on" ? "digest" : val;
+				if (normalized === "digest" || normalized === "full" || normalized === "sync" || normalized === "off") {
+					const next = saveConfig(handoffPatch(normalized));
+					const mode = handoffUiMode(next);
+					const desc: Record<HandoffUiMode, string> = {
+						digest: "handoff: digest. Bounded pi-side summary (24k chars on ACP) ships on fresh/rotated sessions or other-provider turns.",
+						full: "handoff: full. Full untruncated pi-side context (up to 900k chars on ACP) ships on fresh/rotated sessions or other-provider turns.",
+						sync: "handoff: sync. ACP canonical JSONL checkpoint sync (up to 3 MiB; auto-falls back to digest on repeated prefix churn).",
+						off: "handoff: off. agy prompts contain only your message (post-compaction recovery still ships once).",
+					};
+					ui?.notify(desc[mode], "info");
 				} else {
-					ui?.notify(`digest: ${loadConfig().digest ? "on" : "off"}\nusage: /agy digest on|off`, "info");
+					ui?.notify(`handoff: ${handoffUiMode(loadConfig())}\nusage: /agy handoff digest|full|sync|off`, "info");
 				}
 				return;
 			}
@@ -2577,12 +2594,12 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			values: ["0", "1", "5", "10", "15", "30", "60", "120", "360", "720", "1440"],
 		},
 		{
-			id: "digest",
-			label: "Context digest",
+			id: "handoff",
+			label: "Context handoff",
 			description:
-				"Ship pi-side context (handoffs, other-provider turns, compactions) to agy when the delta is non-empty. Pure antigravity sessions keep byte-stable prompts.",
-			currentValue: config.digest ? "on" : "off",
-			values: ["on", "off"],
+				"How pi-side context ships to agy on fresh/rotated sessions or provider switches. digest: bounded summary (24k chars on ACP). full: full untruncated context (up to 900k chars on ACP, ideal for <=200k lean sessions). sync: ACP canonical JSONL checkpoint sync (3 MiB, auto-falls back on prefix churn). off: disable normal handoff (compaction recovery still ships once).",
+			currentValue: handoffUiMode(config),
+			values: ["digest", "full", "sync", "off"],
 		},
 		{
 			id: "system-prompt",
@@ -2647,8 +2664,10 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 							pending.bridgeTools = newValue as BridgeTools;
 						} else if (id === "turn-cap") {
 							pending.turnTimeoutMin = Number(newValue);
-						} else if (id === "digest") {
-							pending.digest = newValue === "on";
+						} else if (id === "handoff") {
+							const patch = handoffPatch(newValue as HandoffUiMode);
+							pending.digest = patch.digest;
+							pending.handoff = patch.handoff;
 						} else if (id === "system-prompt") {
 							pending.systemPrompt = newValue === "on";
 						} else if (id === "auto-rotate") {
@@ -2713,7 +2732,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 					pending.defaultModel !== undefined ? `AskAntigravity model=${next.defaultModel}` : null,
 					pending.defaultThinking !== undefined ? `AskAntigravity thinking=${next.defaultThinking}` : null,
 					pending.bridgeTools !== undefined ? `bridge=${next.bridgeTools}` : null,
-					pending.digest !== undefined ? `digest=${next.digest ? "on" : "off"}` : null,
+					pending.handoff !== undefined || pending.digest !== undefined ? `handoff=${handoffUiMode(next)}` : null,
 					pending.systemPrompt !== undefined ? `system-prompt=${next.systemPrompt ? "on" : "off"}` : null,
 					pending.autoRotateAccounts !== undefined ? `auto-rotate=${next.autoRotateAccounts ? "on" : "off"}` : null,
 					pending.turnTimeoutMin !== undefined ? `turn cap=${next.turnTimeoutMin === 0 ? "off" : `${next.turnTimeoutMin}m`}` : null,

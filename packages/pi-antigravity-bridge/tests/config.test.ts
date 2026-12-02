@@ -674,6 +674,15 @@ test("config: handoff mode defaults to digest, env and file opt into sync, junk 
 			fs.writeFileSync(p, JSON.stringify({ handoff: "sync" }));
 			assert.equal(loadConfig(p).handoff, "sync");
 		});
+		withoutAgyEnvs(() => {
+			process.env.AGY_HANDOFF = "full";
+			assert.equal(loadConfig(p).handoff, "full");
+			delete process.env.AGY_HANDOFF;
+		});
+		withoutAgyEnvs(() => {
+			fs.writeFileSync(p, JSON.stringify({ handoff: "full" }));
+			assert.equal(loadConfig(p).handoff, "full");
+		});
 		let warned: string[] = [];
 		withoutAgyEnvs(() => {
 			fs.writeFileSync(p, JSON.stringify({ handoff: "stream" }));

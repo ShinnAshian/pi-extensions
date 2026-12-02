@@ -49,6 +49,7 @@ export type Engine = "stream-json" | "acp";
  *  fall back here. Startup checks that the required agy CLI is available. */
 export const DEFAULT_ENGINE: Engine = "acp";
 export type AgyMode = "accept-edits" | "plan";
+export type HandoffMode = "digest" | "full" | "sync";
 export type ThinkingTier = "low" | "medium" | "high" | "xhigh";
 export type BridgeTools = "none" | "mcp" | "all" | "codemode";
 
@@ -110,9 +111,11 @@ export interface AgyConfig {
 	acp: AcpConfig;
 	mode: AgyMode;
 	/** Fresh-conversation handoff style. "digest" (default) ships the bounded
-	 *  context digest; "sync" ships canonical history checkpoints (ACP only —
-	 *  stream-json keeps the digest path regardless). AGY_HANDOFF=sync opts in. */
-	handoff: "digest" | "sync";
+	 *  context digest (24k chars on ACP); "full" ships full untruncated context
+	 *  up to ACP's safe frame budget (~200k+ tokens, ideal for lean sessions);
+	 *  "sync" ships canonical JSONL history checkpoints (ACP only — stream-json
+	 *  keeps the digest path regardless). AGY_HANDOFF=digest|full|sync opts in. */
+	handoff: HandoffMode;
 	/** Fail-closed kill switch for provider turns. ON = every provider turn
 	 *  is refused visibly: the agy CLI has no review-only enforcement on any
 	 *  path (probed 2026-10-07, upstream #1181: plan mode stages a plan and
@@ -462,10 +465,13 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 				: "accept-edits";
 
 	const handoffRaw = (process.env.AGY_HANDOFF ?? file.handoff ?? DEFAULTS.handoff).toString().toLowerCase();
-	const handoff: "digest" | "sync" = handoffRaw === "sync" ? "sync" : handoffRaw === "digest" ? "digest" : (() => {
-		parseWarnings.push(`handoff: ${String(handoffRaw)} is not digest|sync; using ${DEFAULTS.handoff}`);
-		return DEFAULTS.handoff;
-	})();
+	const handoff: HandoffMode =
+		handoffRaw === "sync" || handoffRaw === "full" || handoffRaw === "digest"
+			? handoffRaw
+			: (() => {
+				parseWarnings.push(`handoff: ${String(handoffRaw)} is not digest|full|sync; using ${DEFAULTS.handoff}`);
+				return DEFAULTS.handoff;
+			})();
 
 	const envPerm = process.env.AGY_SKIP_PERMISSIONS;
 	const skipPermissions =
