@@ -92,11 +92,10 @@ Compared to upstream `@estebanforge/pi-antigravity-bridge@1.15.1`:
 
 ## Installing This Fork
 
-Clone the repository and point Pi at `packages/pi-antigravity-bridge`:
+Install from GitHub with pi's package manager:
 
 ```bash
-git clone https://github.com/ShinnAshian/pi-extensions.git
-pi install ./pi-extensions/packages/pi-antigravity-bridge
+pi install git:github.com/ShinnAshian/pi-extensions
 ```
 
-Or reference the local package directory in `~/.pi/agent/settings.json` under `packages`.
+This installs the whole fork repository; its root `package.json` loads only the antigravity bridge extension. Update with `pi update --extensions`. If you previously installed `npm:@estebanforge/pi-antigravity-bridge`, run `pi remove npm:@estebanforge/pi-antigravity-bridge` first so both versions do not load.
