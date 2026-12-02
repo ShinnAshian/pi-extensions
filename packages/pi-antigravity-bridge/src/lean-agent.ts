@@ -36,9 +36,19 @@ export interface LeanAgentTool {
  *  defaults bridged / pair only) each get the protocol their surface needs.
  *  The default-agent prompt notes cannot serve here: they claim typed
  *  per-tool surfaces a lean agent never has. */
-export function leanAgentBody({ tools }: { tools: ReadonlyArray<LeanAgentTool> }): string {
+export function leanAgentBody({
+	tools,
+	directTools,
+}: {
+	tools: ReadonlyArray<LeanAgentTool>;
+	directTools?: ReadonlyArray<string>;
+}): string {
 	const available = new Set(tools.map((t) => t.name));
 	const direct = DIRECT_TOOL_NAMES.filter((n) => available.has(n));
+	const directSet = new Set<string>(direct);
+	const codemodeDirect = available.has("codemode")
+		? [...new Set((directTools ?? []).filter((n) => n && n !== "codemode" && !directSet.has(n) && available.has(n)))]
+		: [];
 	const parts: string[] = [
 		'You run embedded in pi as a lean agent: your only tool is call_mcp_tool, and it reaches exactly one MCP server, "pi-bridge" (the pi extension bridge).',
 		'Call it with ServerName "pi-bridge", ToolName set to the pi tool name, and Arguments set to that tool\'s arguments object.',
@@ -47,8 +57,12 @@ export function leanAgentBody({ tools }: { tools: ReadonlyArray<LeanAgentTool> }
 		parts.push(`Direct pi tools, call by ToolName with their arguments: ${direct.join(", ")}.`);
 	}
 	if (available.has("codemode")) {
+		const extraDirect =
+			codemodeDirect.length > 0
+				? ` Direct pi tools alongside codemode (call directly by ToolName; use bridge_tool_info for schema if needed): ${codemodeDirect.join(", ")}.`
+				: "";
 		parts.push(
-			'All pi tool work runs through ToolName "codemode": Arguments {"code": "<JavaScript source>"}. Scripts run pi-side as the body of an async function: top-level await and return work; call pi tools as tools.<name>(args) (tools.read, tools.bash, tools.edit, tools.write, tools.grep, tools.find, tools.ls, plus every extension tool); ALL_TOOLS lists every callable tool and searchTools("<query>") ranks them. Batch related steps into one script instead of many calls.',
+			`All pi tool work runs through ToolName "codemode": Arguments {"code": "<JavaScript source>"}. Scripts run pi-side as the body of an async function: top-level await and return work; call pi tools as tools.<name>(args) (tools.read, tools.bash, tools.edit, tools.write, tools.grep, tools.find, tools.ls, plus every extension tool); ALL_TOOLS lists every callable tool and searchTools("<query>") ranks them. Batch related steps into one script instead of many calls.${extraDirect}`,
 		);
 	}
 	parts.push(

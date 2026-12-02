@@ -67,6 +67,24 @@ describe("lean-agent body", () => {
 		assert.match(body, /\bbash\b/);
 		assert.doesNotMatch(body, /\bgrep\b/);
 	});
+
+	test("codemode catalog with directTools lists only authorized extra direct tools", () => {
+		const body = leanAgentBody({
+			tools: [{ name: "codemode" }, { name: "ask_user_question" }, { name: "compress" }],
+			directTools: ["ask_user_question", "compress", "compress", "codemode", "inactive_tool"],
+		});
+		assert.match(body, /Direct pi tools alongside codemode .*?: ask_user_question, compress\./);
+		assert.doesNotMatch(body, /inactive_tool/);
+	});
+
+	test("directTools ignored when codemode is not bridged", () => {
+		const body = leanAgentBody({
+			tools: [{ name: "read" }, { name: "compress" }],
+			directTools: ["compress"],
+		});
+		assert.doesNotMatch(body, /alongside codemode/);
+		assert.doesNotMatch(body, /\bcompress\b/);
+	});
 });
 
 describe("lean-agent frontmatter", () => {

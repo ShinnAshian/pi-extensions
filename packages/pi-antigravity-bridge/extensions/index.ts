@@ -408,14 +408,22 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (!leanAgent) return undefined;
 			// No bridge, no lean: the body would teach a tool surface nothing
 			// exposes (bridgeTools none, or the listener never started).
-			if (!mcpHandle || getBridgeTools().length === 0) {
+			const bridgeToolsNow = getBridgeTools();
+			if (!mcpHandle || bridgeToolsNow.length === 0) {
 				if (!leanSkippedWarned) {
 					leanSkippedWarned = true;
 					fileLog.log("lean-skipped", { reason: "no bridge tools" }, "warn");
 				}
 				return undefined;
 			}
-			return { name: LEAN_AGENT_NAME, body: leanAgentBody({ tools: getBridgeTools() }) };
+			const cfg = loadConfig();
+			return {
+				name: LEAN_AGENT_NAME,
+				body: leanAgentBody({
+					tools: bridgeToolsNow,
+					directTools: cfg.bridgeTools === "codemode" ? cfg.codemodeDirectTools : undefined,
+				}),
+			};
 		},
 		// Resolved per turn: /agy and AGY_USAGE_ESTIMATE changes apply without
 		// a restart. Without this the driver defaults to "estimate" and the
