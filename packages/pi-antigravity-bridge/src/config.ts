@@ -96,6 +96,11 @@ export interface AcpConfig {
 	 *  recover if the server process itself has a wedged socket.
 	 *  Env AGY_ACP_SESSION_RETRY wins over the file. */
 	sessionRetryOnTimeout: boolean;
+	/** Lean agent mode: spawn the ACP engine with a staged lean agent file
+	 *  (default components excluded) so the model's only tool is the bridge
+	 *  MCP surface. Default false; changing it requires a pi restart (the
+	 *  agent file stages at spawn). Env AGY_ACP_LEAN_AGENT wins over the file. */
+	leanAgent: boolean;
 }
 
 export interface AgyConfig {
@@ -151,6 +156,13 @@ export interface AgyConfig {
 	 *  on the installed pi. The notice never repeats; /agy patch-cleanup is
 	 *  always available. */
 	patchCleanupNotified?: boolean;
+	/** Consent record for the stream-json warning modal (google-antigravity/
+	 *  antigravity-cli#1890: the staged prompt rides `--agent`, so turns bill
+	 *  as custom-agent requests; Google weighted those at 4x quota on agy
+	 *  1.5.17 and reverted it server-side on 2026-11-30). The modal is PAUSED
+	 *  (no call site shows it), so this flag is written by nothing today and
+	 *  kept only for the rewire. */
+	streamJsonAcknowledged?: boolean;
 	/** config.json values that were present but unparseable and fell back or
 	 *  failed closed (issue #23). Surfaced by /agy doctor; undefined when
 	 *  every value parsed. Computed per load, never persisted by saveConfig. */
@@ -159,10 +171,13 @@ export interface AgyConfig {
 	 *  Absent = agy's default agent. ACP turns ignore it (no protocol slot). */
 	agent?: string;
 	/** Which pi tools the MCP bridge exposes to agy: "none" (bridge off),
-	 *  "all" (every registered non-builtin tool incl. other Ask* delegations;
+	 *  "all" (every registered non-core-builtin tool incl. other Ask*
+	 *  delegations; pi 1.x builtin MCP/discovery tools ride the proxied pair on
+	 *  both engines, and ACP declares the seven default builtins directly;
 	 *  default - users expect the bridge working out of the box, and the
 	 *  "mcp" surface serves an empty catalog on installs without
-	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools + skills bridge only). */
+	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools, pi 1.x builtin MCP and
+	 *  tool_search tools + skills bridge only). */
 	bridgeTools: BridgeTools;
 	/** Extra pi tools exposed directly alongside `codemode` when
 	 *  `bridgeTools === "codemode"` (default `["ask_user_question"]`).
@@ -283,6 +298,7 @@ const DEFAULTS: AgyConfig = {
 		usageEstimate: "estimate",
 		sessionTimeoutMs: 20_000,
 		sessionRetryOnTimeout: false,
+		leanAgent: false,
 	},
 };
 
@@ -610,7 +626,16 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 	const sessionRetryOnTimeout = envSessionRetry !== undefined
 		? ["1", "true", "on"].includes(envSessionRetry.toLowerCase())
 		: parseBoolish(fileAcp.sessionRetryOnTimeout, "acp.sessionRetryOnTimeout", DEFAULTS.acp.sessionRetryOnTimeout, parseWarnings);
-	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout };
+	const envLeanRaw = process.env.AGY_ACP_LEAN_AGENT;
+	const leanAgent =
+		envLeanRaw === undefined
+			? parseBoolish(fileAcp.leanAgent, "acp.leanAgent", DEFAULTS.acp.leanAgent, parseWarnings)
+			: (parseBoolishLiteral(envLeanRaw) ?? (() => {
+				// Issue #23 convention: junk falls back to the default AND warns.
+				parseWarnings.push(`AGY_ACP_LEAN_AGENT: ${JSON.stringify(envLeanRaw)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.acp.leanAgent}`);
+				return DEFAULTS.acp.leanAgent;
+			})());
+	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout, leanAgent };
 
 	// Custom agent for stream-json turns (--agent). Env wins over the file
 	// (same pattern as mode). Normalized (trim/cap/control-strip); an empty
@@ -647,6 +672,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		agent,
 		approvals: { gateMode, mode: gateAskMode },
 		patchCleanupNotified: file.patchCleanupNotified === true,
+		streamJsonAcknowledged: file.streamJsonAcknowledged === true,
 		parseWarnings: parseWarnings.length > 0 ? parseWarnings : undefined,
 	};
 }
@@ -694,6 +720,10 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 			patchAcp?.sessionRetryOnTimeout
 				?? parseBoolishLiteral(fileAcp.sessionRetryOnTimeout)
 				?? DEFAULTS.acp.sessionRetryOnTimeout,
+		leanAgent:
+			patchAcp?.leanAgent
+				?? parseBoolishLiteral(fileAcp.leanAgent)
+				?? DEFAULTS.acp.leanAgent,
 	};
 	// The DEFAULTS 0 is a load-time placeholder (defaultTurnTimeoutMin resolves
 	// per TTY state); persisting it would flip absence into "cap disabled"

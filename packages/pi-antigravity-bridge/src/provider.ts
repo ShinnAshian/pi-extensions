@@ -40,6 +40,7 @@ import { clampOverflowUsage, toPiUsage } from "./stream-events.js";
 import { applyContextFloor, estimateContextTokens } from "./context-estimate.js";
 import { filterAvailableSkills, textHash } from "./sys-prompt.js";
 import { mapAgyToolToNative } from "./native-tools.js";
+import { ACP_MUTATING_TOOLS } from "./native-fileops.js";
 import { toAgyEffort, type AgyModelEntry } from "./models.js";
 import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js";
 import { SessionStore, type AgySession } from "./sessions.js";
@@ -50,7 +51,7 @@ import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-ga
 import type { ApprovalDecision, ApprovalPayload, ApprovalParkApi } from "./mcp-server.js";
 import path from "node:path";
 import { TurnDiffContext, createExecGitOps, formatInlineDiff, parseEditToolInput } from "./diff-render.js";
-import { stageSyspromptAgent } from "./sysprompt-agent.js";
+import { carrierScrubInfo, stageSyspromptAgent } from "./sysprompt-agent.js";
 import { buildImageNote, stagePromptImages } from "./prompt-images.js";
 
 const DEFAULT_TIMEOUT_MIN = 10;
@@ -281,6 +282,7 @@ export interface FullPromptOptions {
 	codemodePure?: boolean;
 	directTools?: readonly string[];
 	acpToolsDirect?: boolean;
+	lean?: boolean;
 }
 
 /** Cohesive tool-priority instruction for codemode-first sessions: avoids
@@ -327,8 +329,9 @@ export function buildFullPrompt(
 	const parts: string[] = [];
 	if (systemPrompt) {
 		const cleaned = stripPiBaseInstructions(systemPrompt);
-		const body = cleaned ? `${cleaned}\n\n${toolNotes(options)}` : toolNotes(options);
-		parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${body}\n\n${SYSTEM_PROMPT_END}`);
+		const notes = toolNotes(options);
+		const body = cleaned && notes ? `${cleaned}\n\n${notes}` : cleaned || notes;
+		if (body) parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${body}\n\n${SYSTEM_PROMPT_END}`);
 	}
 	if (digest) {
 		parts.push(`${DIGEST_PREAMBLE}\n\n${digest}`);
@@ -340,8 +343,11 @@ export function buildFullPrompt(
 }
 
 /** Shared note composition for the system prompt block and the stream-json
- *  staged agent file (which concatenates the notes without buildFullPrompt). */
+ *  staged agent file (which concatenates the notes without buildFullPrompt).
+ *  Lean sessions ship NO notes: every note asserts a typed per-tool surface
+ *  a lean agent never has; the staged lean agent body is the protocol. */
 function toolNotes(options?: FullPromptOptions): string {
+	if (options?.lean) return "";
 	if (options?.codemodeOnly) {
 		return buildCodemodePriorityNote({ pure: options.codemodePure, directTools: options.directTools });
 	}
@@ -711,13 +717,16 @@ export function sessionKey(
 	options: SimpleStreamOptions | undefined,
 	cwd: string,
 	engine: "stream-json" | "acp",
+	lean = false,
 ): string {
 	const sid = (options as { sessionId?: string } | undefined)?.sessionId;
 	const base = sid && sid.length > 0 ? `sid:${sid}` : `cwd:${cwd}`;
 	// Engine-scoped keys (plan 9.4): one ACP turn must never touch the stream
 	// binding and vice versa. Un-suffixed keys = stream-json, byte-compatible with
-	// every store that predates the ACP engine.
-	return base + (engine === "acp" ? "@acp" : "");
+	// every store that predates the ACP engine. The lean marker scopes agent
+	// modes apart the same way: a lean flip restarts into a fresh conversation
+	// instead of resuming history recorded under the other agent file.
+	return base + (engine === "acp" ? "@acp" : "") + (lean ? "@lean" : "");
 }
 
 /** Rotate the bound agy conversation after pi compacts the session.
@@ -786,6 +795,9 @@ export interface NativeDisplayEvent {
 	 *  extension resolve the polled pi tool via the escalation registry. */
 	callId?: string;
 	path?: string;
+	/** Search target of a search-class native call (grep pattern, web
+	 *  query); read and command calls leave it undefined. */
+	query?: string;
 	command?: string;
 	output?: string;
 	diff?: string;
@@ -814,6 +826,8 @@ export interface StreamSimpleDeps {
 	 *  read decides (tests); production wiring always passes it so a
 	 *  mid-session config flip cannot move one side of a parked turn. */
 	engine?: "stream-json" | "acp";
+	/** Lean agent mode, latched at extension load (see DriverDeps). */
+	leanAgent?: boolean;
 	/** Output-only ACP tool events; persisted as TUI entries, never sent to
 	 *  Antigravity or dispatched through Pi's executable tools. */
 	onNativeEvent?: (event: NativeDisplayEvent) => void;
@@ -1715,6 +1729,11 @@ export interface DriverDeps {
 	pendingCompactionHandoff?: Set<string>;
 	/** Active engine (config), for engine-scoped session keys. */
 	engine: "stream-json" | "acp";
+	/** Lean agent mode, LATCHED at provider construction: the spawned process
+	 *  only sees the flag at spawn, so notes/catalog/session keys must follow
+	 *  the latched value, not a live config read (a mid-session flip is
+	 *  restart-applies). */
+	leanAgent?: boolean;
 	/** Live pi-side tool visibility (see StreamSimpleDeps). */
 	hasActiveTool?: (name: string) => boolean;
 	/** Per-provider handoff runtime (see StreamSimpleDeps). */
@@ -1772,11 +1791,14 @@ function emitToolUse(
 	stream.end();
 }
 
-/** ACP edit-class tool names that carry a file-path arg and land the file on
- *  disk (observed live: edit_file, create_file, write_file on agy 1.5.11).
- *  Read/execute tools also match the arg-shape heuristic but produce no diff
- *  (unchanged content), so the gate avoids mislabeling them as edits. */
-const ACP_EDIT_TOOLS = new Set(["edit_file", "create_file", "write_to_file", "write_file"]);
+/** ACP tool names that carry a file-path arg and land the file on disk.
+ *  Shared with the compaction fileOps classification (native-fileops.ts),
+ *  so the diff gate and the <modified-files> list agree on what an edit is. */
+const ACP_EDIT_TOOLS = ACP_MUTATING_TOOLS;
+
+/** agy ACP tools that read a file's content; the only native calls whose
+ *  path belongs in the compaction read list (#32). */
+const ACP_READ_TOOLS = new Set(["read_file", "view_file"]);
 
 export function consumeActivity(
 	stream: AssistantMessageEventStream,
@@ -1821,12 +1843,21 @@ function callIdArg(args: Record<string, unknown>): string | undefined {
 	return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
-/** File-path argument of an ACP edit tool (observed: `file_path`); other
- *  tool kinds (execute, read) don't carry one. Returns undefined for
- *  non-edit tools. */
-function acpEditFileArg(args: Record<string, unknown>): string | undefined {
+/** File-path argument of an ACP tool call (observed: `file_path` on edits,
+ *  `AbsolutePath` on view_file). Returns undefined when no path-like arg
+ *  exists. */
+function acpFileArg(args: Record<string, unknown>): string | undefined {
 	for (const [k, v] of Object.entries(args)) {
 		if (typeof v === "string" && v.trim() && /file|path/i.test(k)) return v;
+	}
+	return undefined;
+}
+
+/** Search-target argument of an ACP search call (observed: grep_search's
+ *  `pattern`, search-family `query`). Returns undefined for other calls. */
+function acpQueryArg(args: Record<string, unknown>): string | undefined {
+	for (const [k, v] of Object.entries(args)) {
+		if (typeof v === "string" && v.trim() && /query|pattern/i.test(k)) return v;
 	}
 	return undefined;
 }
@@ -1841,7 +1872,7 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 			//      output the stream-json engine produces, one readFileSync.
 			if (feats.engine === "acp") {
 				const d = activity.diff;
-				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpEditFileArg(activity.args) : undefined;
+				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpFileArg(activity.args) : undefined;
 				const file = d?.path ?? (editFile ? (path.isAbsolute(editFile) ? editFile : path.resolve(cwd, editFile)) : undefined);
 				let diffText = d ? formatInlineDiff(d.oldText ?? "", d.newText) : undefined;
 				if (!d && file) {
@@ -1854,10 +1885,18 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 					diffText = diffCtx.diffEdit(file, disk).text;
 				}
 				const command = ["CommandLine", "command_line", "command"].map((k) => activity.args[k]).find((v): v is string => typeof v === "string" && v.length > 0);
+				// Read/search calls carry no diff; capture their target so the
+				// entry keeps the path/query and the compaction fileOps (#32)
+				// can list what agy read. Allowlist beats arg shape: a rename
+				// degrades to no capture, while shape-matching would list
+				// directories and command working dirs as read files.
+				const query = !d && !editFile && !command ? acpQueryArg(activity.args) : undefined;
+				const readArg = !d && !editFile && !command && !query && ACP_READ_TOOLS.has(activity.name) ? acpFileArg(activity.args) : undefined;
+				const readPath = readArg ? (path.isAbsolute(readArg) ? readArg : path.resolve(cwd, readArg)) : undefined;
 				let displayed = false;
 				try {
 					if (feats.onNativeEvent) {
-						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
+						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file ?? readPath, query, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
 						displayed = true;
 					}
 				} catch { /* A stale renderer must never fail the model turn. */ }
@@ -1955,7 +1994,7 @@ async function runTurnDriver(
 	const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
 
 	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-	const key = sessionKey(options, cwd, deps.engine);
+	const key = sessionKey(options, cwd, deps.engine, deps.leanAgent === true);
 	// Ephemeral helper calls (pi compaction / branch summarization set
 	// cacheRetention: "none"; cache warming / replay callers set
 	// disableContinuation: true) must run in a fresh, isolated agy
@@ -1967,6 +2006,9 @@ async function runTurnDriver(
 	let compactionHandoff =
 		!ephemeral && !existing?.conversationId && Boolean(deps.pendingCompactionHandoff?.has(key));
 	const messageCount = context.messages.length;
+	// Re-read for the LATE-delivery path below: the fresh-pass `config` above
+	// may predate a steer that landed mid-turn, and the late run wants the
+	// then-current mode/timeout values.
 	const config = loadConfig();
 	if (!ephemeral) blocks.contextFloor = estimateContextTokens(context, config.contextTokenScale);
 	// Settle bookkeeping shared by both store.set paths: the boundary
@@ -1985,7 +2027,15 @@ async function runTurnDriver(
 	// Continuation: resolve parked round-trips from pi's toolResult messages,
 	// then re-attach to the still-running agy turn. No new user event is sent:
 	// agy receives the result via the bridge's MCP HTTP response.
-	const results = collectToolResults(context.messages, deps.roundTrips.pendingIds);
+	// Ephemeral passes (summaries, cache warming) and handoff passes with no
+	// live turn to reattach to never continue (#33): a stale pending
+	// toolResult would let a throwaway caller consume the live turn, or let
+	// the digest dispatch settle quietly over a stale escalated ack instead
+	// of shipping the handoff.
+	const collectibleIds = ephemeral || (compactionHandoff && !deps.driver.activeHandle)
+		? []
+		: deps.roundTrips.pendingIds;
+	const results = collectToolResults(context.messages, collectibleIds);
 	const isContinuation = results.length > 0;
 
 	// External context compression (e.g. billion-context-pi auto-pruning or
@@ -2074,6 +2124,11 @@ async function runTurnDriver(
 	// that survives its first pass is only findable here. Claims are
 	// single-use; entries stay pollable for a late model poll.
 	let redeliveryConversation: string | undefined;
+	// A strand redelivery into a conversation other than the current binding
+	// is a side trip: the answer belongs where the question was asked. The
+	// settle must keep the fresh record - the recreate check below must not
+	// read this as a mid-turn conversation recreation (#33).
+	let redeliverySideTrip = false;
 	const collectStranded = (): LateToolResult[] =>
 		deps.roundTrips.claimAllUndelivered().map((view) => {
 			redeliveryConversation ??= view.conversationId;
@@ -2151,6 +2206,9 @@ async function runTurnDriver(
 		acpBashActive = true;
 	}
 	const acpToolsDirect = deps.engine === "acp" && config.bridgeTools === "all" && acpBashActive;
+	// Lean agent mode: notes suppressed (see toolNotes); latched at factory
+	// time because the spawned process only saw the flag at spawn.
+	const lean = deps.leanAgent === true;
 	// The sync orchestrator for THIS pass when the sync gate dispatched; the
 	// settle (and the park persist) sit outside the fresh-pass block, so the
 	// binding is function-level (the round-1 settle scope trap).
@@ -2166,6 +2224,7 @@ async function runTurnDriver(
 		// Dead turn: claim NOW (single-use). A live turn claims after outcome
 		// instead — claiming here would eat the post-outcome recovery.
 		if (!ephemeral) late.push(...collectStranded());
+		redeliverySideTrip = redeliveryConversation !== undefined && redeliveryConversation !== existing?.conversationId;
 		// A steer with a bound conversation leads the fresh dispatch instead of
 		// stopping quietly: the trailing user run becomes the prompt, so the
 		// message is answered rather than dropped or left to the digest window.
@@ -2353,7 +2412,7 @@ async function runTurnDriver(
 				// inputFor hard-fails past the outbound frame budget and the
 				// coordinator calls throw on invariants: both must fail the turn
 				// visibly, not surface as an unhandled rejection.
-				const promptOpts: FullPromptOptions = { codemodeOnly: codemodeNote, codemodePure: config.codemodePure, directTools: config.codemodeDirectTools, acpToolsDirect };
+				const promptOpts: FullPromptOptions = { codemodeOnly: codemodeNote, codemodePure: config.codemodePure, directTools: config.codemodeDirectTools, acpToolsDirect, lean };
 				const input = turn.inputFor({
 					prompt: buildFullPrompt(sys, "", userPrompt ?? "", promptOpts) + stageImageNote(syncImages),
 					images: syncImages,
@@ -2413,9 +2472,14 @@ async function runTurnDriver(
 		// agy's server-side prompt cache.
 		const wantDigest = (config.digest || compactionHandoff || compactionResume) && !runTruncated;
 		const maxChars = digestMaxCharsForEngine(engine, promptBytes);
+		// A late delivery into a conversation agy already holds stays digest-less
+		// (the digest would re-send context agy has); into a fresh conversation
+		// (post-preempt rotation, #33) the late prompt is the FIRST thing agy
+		// sees, so the digest must ship with it.
+		const digestSkipsLate = late.length > 0 && Boolean(existing?.conversationId);
 		const digestRes =
 			!syncTurn &&
-			wantDigest && maxChars !== null && late.length === 0 && !resume
+			wantDigest && maxChars !== null && !digestSkipsLate && !resume
 				? buildContextDigestResult(context.messages, watermark, {
 						bound: Boolean(existing?.conversationId),
 						seenSummaryId: existing?.digestSummaryId,
@@ -2500,14 +2564,18 @@ async function runTurnDriver(
 		if (deps.engine !== "acp") {
 			if (rawSysPrompt && !config.agent) {
 				const cleanedSys = stripPiBaseInstructions(rawSysPrompt);
-				const stagedName = stageSyspromptAgent(
-					[
-						SYSTEM_PROMPT_PREAMBLE,
-						...(cleanedSys ? [cleanedSys] : []),
-						toolNotes({ codemodeOnly: codemodeNote, codemodePure: config.codemodePure, directTools: config.codemodeDirectTools, acpToolsDirect }),
-					].join("\n\n"),
-				);
+				const notes = toolNotes({ codemodeOnly: codemodeNote, codemodePure: config.codemodePure, directTools: config.codemodeDirectTools, acpToolsDirect, lean });
+				const stagedBody = [
+					SYSTEM_PROMPT_PREAMBLE,
+					...(cleanedSys ? [cleanedSys] : []),
+					...(notes ? [notes] : []),
+				].join("\n\n");
+				const stagedName = stageSyspromptAgent(stagedBody);
 				if (stagedName) {
+					// Issue #30 telemetry: separates "scrub ran, still 429" from
+					// "pi reworded upstream and the scrub no longer matches".
+					const scrub = carrierScrubInfo(stagedBody);
+					deps.log?.("sysprompt-scrub", { opening: scrub.opening, docsLine: scrub.docsLine }, "info");
 					agent = stagedName;
 					sysPrompt = undefined;
 					stagedAgentName = stagedName;
@@ -2554,7 +2622,7 @@ async function runTurnDriver(
 						// Both features off: the variant would equal the plain prompt.
 						if (!fbSys && !freshDigest?.text) return undefined;
 						return {
-							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, codemodePure: config.codemodePure, directTools: config.codemodeDirectTools, acpToolsDirect }) + stageImageNote(runImages),
+							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, codemodePure: config.codemodePure, directTools: config.codemodeDirectTools, acpToolsDirect, lean }) + stageImageNote(runImages),
 							contextBlock: freshDigest?.text
 								? {
 										uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
@@ -2564,15 +2632,21 @@ async function runTurnDriver(
 						};
 					})()
 				: undefined;
+		// Late delivery keeps the context-free framing only when agy already
+		// holds the conversation; a fresh conversation gets the full composition
+		// (system prompt + digest) with the late results appended (#33).
+		const freshLate = late.length > 0 && !existing?.conversationId;
 		const fullPrompt =
-			(late.length > 0
+			(late.length > 0 && !freshLate
 				? buildLateResultPrompt(late, deliveredPrompt || undefined)
 				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, {
 						codemodeOnly: codemodeNote,
 						codemodePure: config.codemodePure,
 						directTools: config.codemodeDirectTools,
 						acpToolsDirect,
-					})) +
+						lean,
+					}) +
+					(freshLate ? `\n\n${buildLateResultPrompt(late)}` : "")) +
 			stageImageNote(runImages);
 		if (!syncTurn) {
 			try {
@@ -2928,8 +3002,12 @@ async function runTurnDriver(
 		// #1). The recreation turn itself is past the gate, so it is the
 		// documented residual; recovery starts on the next turn.
 		if (existing?.conversationId && outcome.conversationId !== existing.conversationId) {
-			store.delete(key);
-			stagedAgentByConversation.delete(existing.conversationId);
+			if (redeliverySideTrip) {
+				deps.log?.("redelivery-side-trip", { conversation: outcome.conversationId, key }, "info");
+			} else {
+				store.delete(key);
+				stagedAgentByConversation.delete(existing.conversationId);
+			}
 		} else if (outcome.status === "OK" && !outcome.aborted) {
 			if (rotationGuardArmed()) {
 				deps.log?.("rotation-binding-deferred", { conversation: outcome.conversationId, key }, "info");
@@ -3095,6 +3173,9 @@ export function createStreamSimple(
 				// and keying the session as @acp would store a stream
 				// conversationId under the wrong engine scope.
 				engine: selected === deps.acpDriver ? "acp" : "stream-json",
+				// Lean rides the ACP driver only: on the stream fallback the
+				// default-agent carrier surface is the contract.
+				leanAgent: selected === deps.acpDriver ? deps.leanAgent : undefined,
 				log: deps.log,
 			});
 		} else {
