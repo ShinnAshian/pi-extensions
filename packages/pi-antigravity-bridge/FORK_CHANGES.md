@@ -95,7 +95,7 @@ Compared to upstream `@estebanforge/pi-antigravity-bridge@1.15.1`:
 Install from GitHub with pi's package manager:
 
 ```bash
-pi install git:github.com/ShinnAshian/pi-extensions
+pi install git:github.com/ShinnAshian/pi-antigravity-bridge
 ```
 
-This installs the whole fork repository; its root `package.json` loads only the antigravity bridge extension. Update with `pi update --extensions`. If you previously installed `npm:@estebanforge/pi-antigravity-bridge`, run `pi remove npm:@estebanforge/pi-antigravity-bridge` first so both versions do not load.
+[ShinnAshian/pi-antigravity-bridge](https://github.com/ShinnAshian/pi-antigravity-bridge) contains only this package and is synced automatically from `packages/pi-antigravity-bridge` in [ShinnAshian/pi-extensions](https://github.com/ShinnAshian/pi-extensions). Update with `pi update --extensions`. If you previously installed `npm:@estebanforge/pi-antigravity-bridge`, run `pi remove npm:@estebanforge/pi-antigravity-bridge` first so both versions do not load.

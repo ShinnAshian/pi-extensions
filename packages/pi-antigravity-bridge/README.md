@@ -90,10 +90,10 @@ Full mechanics, configuration, and a sample gate extension: [docs/APPROVAL-GATE.
 Install this fork from GitHub with pi's package manager:
 
 ```bash
-pi install git:github.com/ShinnAshian/pi-extensions
+pi install git:github.com/ShinnAshian/pi-antigravity-bridge
 ```
 
-This installs the whole fork repository; its root `package.json` loads only the antigravity bridge extension. Update with `pi update --extensions`. If you previously installed `npm:@estebanforge/pi-antigravity-bridge`, run `pi remove npm:@estebanforge/pi-antigravity-bridge` first so both versions do not load.
+[ShinnAshian/pi-antigravity-bridge](https://github.com/ShinnAshian/pi-antigravity-bridge) contains only this package and is synced automatically from `packages/pi-antigravity-bridge` in [ShinnAshian/pi-extensions](https://github.com/ShinnAshian/pi-extensions). Update with `pi update --extensions`. If you previously installed `npm:@estebanforge/pi-antigravity-bridge`, run `pi remove npm:@estebanforge/pi-antigravity-bridge` first so both versions do not load.
 
 Requires the **`agy` CLI** installed and authenticated. On an interactive start without it, the extension offers once per process to run Google's official installer after your confirmation, without blocking bridge startup. Linux and macOS download the install script to a temp file and run it under bash; Windows PowerShell uses `irm https://antigravity.google/cli/install.ps1 | iex`. Installation is verified before the success message. Then run `agy` once to complete Google OAuth and restart pi. The extension resolves `agy` on `$PATH`, or via `AGY_BIN`; a bad explicit override gets correction instructions instead of an install, and a too-old `agy` points at `agy update` (the installer cannot upgrade an existing install). Headless sessions print the instructions without installing.
 

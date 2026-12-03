@@ -1,0 +1,36 @@
+name: Sync pi-antigravity-bridge
+
+# Mirrors packages/pi-antigravity-bridge to ShinnAshian/pi-antigravity-bridge so
+# `pi install git:github.com/ShinnAshian/pi-antigravity-bridge` installs only this package.
+# BRIDGE_DEPLOY_KEY: private half of a write-enabled deploy key on the target repo.
+on:
+  push:
+    branches: [main]
+    paths: ["packages/pi-antigravity-bridge/**"]
+  workflow_dispatch:
+
+concurrency: sync-pi-antigravity-bridge
+
+jobs:
+  sync:
+    if: github.repository == 'ShinnAshian/pi-extensions'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Push package to standalone repo
+        env:
+          DEPLOY_KEY: ${{ secrets.BRIDGE_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          msg="$(git log -1 --format=%B)"
+          git clone git@github.com:ShinnAshian/pi-antigravity-bridge.git /tmp/dst
+          rsync -a --delete --exclude .git packages/pi-antigravity-bridge/ /tmp/dst/
+          cd /tmp/dst
+          git add -A
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898237+github-actions[bot]@users.noreply.github.com" \
+            commit -m "$msg" -m "Synced from ShinnAshian/pi-extensions@${GITHUB_SHA::7}"
+          git push origin HEAD:main

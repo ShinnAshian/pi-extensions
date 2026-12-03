@@ -31,12 +31,6 @@
     "vitest": "^4.1.9",
     "yaml": "^2.9.0"
   },
-  "pi": {
-    "extensions": [
-      "./packages/pi-antigravity-bridge/extensions"
-    ],
-    "changelogPath": ""
-  },
   "engines": {
     "node": ">=22.0.0"
   },

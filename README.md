@@ -16,10 +16,10 @@ pi install npm:@estebanforge/pi-agentmemory
 
 ### [pi-antigravity-bridge](packages/pi-antigravity-bridge)
 
-Bridge Pi to Google Antigravity: ACP driver, approval gates, ask tool. This fork's version installs from GitHub:
+Bridge Pi to Google Antigravity: ACP driver, approval gates, ask tool. This fork's version installs from its standalone repository:
 
 ```bash
-pi install git:github.com/ShinnAshian/pi-extensions
+pi install git:github.com/ShinnAshian/pi-antigravity-bridge
 ```
 
 ### [pi-asana-me](packages/pi-asana-me)
