@@ -24,6 +24,16 @@ See [FORK_CHANGES.md](FORK_CHANGES.md) for full details and installation instruc
 
 - Default `bridgeTools` surface changed from `"all"` to `"codemode"` (set `"bridgeTools": "all"` or `AGY_BRIDGE_TOOLS=all` to restore the upstream default).
 
+## [1.19.0] - 2026-12-02
+
+### Added
+
+- Steering cut-in for the ACP engine (issue #38): a message the user sends while a bridge tool round-trip is parked now reaches the model at the next tool boundary instead of after the whole turn ends. With a bound conversation and a live turn, the steer rides the parked call's still-open MCP HTTP response as extra content blocks — a `[pi]`-framed text block stating it supersedes the pre-park plan, plus image blocks when the steer carries images — so agy reads it as a mid-turn user message, not tool output. The last non-escalated bridge result of the batch carries; escalated, approval and rt entries have no model-facing response body and keep the end-of-turn delivery, as do dead turns, unbound records and the stream-json engine (byte-identical there). The carry counts as delivered when the HTTP response is written; if the turn fails afterwards, the pre-turn record holds and the digest re-offers the steer, so nothing is lost pi-side. Verified live on agy 1.5.22 with `scripts/smoke-steering.mjs`: a steered round-trip delivered the carried block and the model answered it at the next boundary, with no duplicate delivery. Lean agent sessions are not live-verified for the carrier (the smoke runs the default agent); under lean the block is plain MCP content and should arrive intact.
+
+### Fixed
+
+- A steer (or any trailing user run) over a dead parked turn with stranded escalated results shipped twice: once joined into the redelivery prompt, then again through the post-outcome sweep, because `steerLedFresh` required `late` to be empty before trusting the dispatch. The flag now fires only when the dispatch actually carries every collected steer — trailing-run prompt or images, each steer at or after `runStart` — so a steer joined with stranded results ships once, an image-only steer no longer duplicates (prompt-null runs count by images), and a steer stranded before the run's start stays with the sweep as its deliverer, duplicating the in-run one instead of losing the other. The fresh steering window also opens for such dispatches, since the sweep that used to claim the steer stays off. Pinned by the reworked orphaned-escalation redelivery test (4 requests → 3) and new steering cases.
+
 ## [1.18.0] - 2026-12-02
 
 ### Added
