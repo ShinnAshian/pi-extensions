@@ -24,6 +24,30 @@ See [FORK_CHANGES.md](FORK_CHANGES.md) for full details and installation instruc
 
 - Default `bridgeTools` surface changed from `"all"` to `"codemode"` (set `"bridgeTools": "all"` or `AGY_BRIDGE_TOOLS=all` to restore the upstream default).
 
+## [1.20.1] - 2026-12-04
+
+### Fixed
+
+- Child process spawns on Windows no longer flash a visible `conhost` console window when running under console-less hosts such as `pi-web` (issue #42, thanks to @JsonSong89 for the report and diagnosis): added `windowsHide: true` to all remaining `spawn`, `execSync`, and `execFileSync` calls across [models.ts](src/models.ts), [agy-version.ts](src/agy-version.ts), [tasks.ts](src/tasks.ts), [ask-tool.ts](src/ask-tool.ts), [patch-cleanup.ts](src/patch-cleanup.ts), [diff-render.ts](src/diff-render.ts), and [extensions/index.ts](extensions/index.ts), pinned by a contract test in [tests/windows-hide.test.ts](tests/windows-hide.test.ts).
+
+## [1.20.0] - 2026-12-03
+
+### Fixed
+
+- Diverged sync continuations no longer stamp a trimmed transcript onto the stale ACP conversation (issue #40, reported and first patched by @rochecompaan; landed with the divergence predicate narrowed to the trim case): when a context hook (pi-context-paging) trims or rewrites earlier turns while a sync turn is parked on a bridge call, the continuation re-plans as a `changed-inflight-prefix` rebuild, and settlement used to ignore the plan (bound() + dispatching() + finish() skipped the id check via freshConversation and adopted the old conversation id), so the terminal checkpoint claimed the trimmed transcript equals the old conversation and every later turn kept continuing warm on a conversation that still holds the evicted turns. Settlement now invalidates with the plan reason and persists the invalidated record, so the next user turn rebuilds a fresh conversation from the trimmed transcript; the churn gate is untouched (it counts only fresh-dispatch `changed-prefix` streaks, not invalidReason rebuilds). The divergence guard is deliberately narrow: a steered continuation (`new-user-during-turn`) is not divergence because the steering carrier already delivered the steer into the same conversation, so its settlement stays terminal and warm, pinned by a new steered-continuation provider test.
+
+### Added
+
+- Auth-state detection with zero credential reads: agy's logged-out and expired-session failures used to surface as raw driver error text with no actionable guidance. A new auth-state module classifies the evidenced auth error wording in driver/spawn error strings and start-anchored notice text a settled turn may carry (same conservative shape as the quota notice: start anchor, 400-character cap), and reclassifies both into a fixed actionable errorMessage ("run `agy acp --login`") that pi-ai classifies as fail-fast — no retry loop, no provider failover, and the raw upstream text is never echoed, so copy drift cannot poison the classification. The module also watches the five known agy credential files by stat metadata only (size/mtime/inode, never a content read, keeping credentials inside the official runtime per Antigravity ToS §6), and session startup now emits a soft once-per-process hint when no credential marker exists anywhere — hedged, because keyring-only logins may legitimately leave none; on agy 1.5.22 the live marker is ~/.config/antigravity/credential-user-scope. Pinned by tests/auth-state.test.ts (10 cases, including the fail-fast classification asserted against pi-ai's real isRetryableAssistantError).
+
+- Configurable ACP context-digest character cap (issue #41, patch by @pechhe; `acp.digestMaxChars` / `AGY_ACP_DIGEST_MAX_CHARS`, valid range `4000`-`120000`, default `24000`): applies to both primary ACP context digests and fresh-rebuild fallback digests (`stream-json` keeps its inline `8000` / `25KB` prompt cap). Lets sessions with large post-compaction tails (such as `keepRecentTokens >= 40000`) preserve recent kept turns after compaction rotation within the `120000`-char `embeddedContext` envelope verified by `scripts/probe-acp-context.mjs`. Invalid or out-of-range values fall back to `24000` with a `parseWarnings` entry.
+
+## [1.19.1] - 2026-12-03
+
+### Fixed
+
+- The shared-quota notice was never detected as a quota exhaustion (issue #39, thanks to @hectormr206 for the report and the fix diagnosis): its prefix word before "quota reached" is hyphenated ("Third-party"), which the detection pattern's `[a-z]+` word class could not match, so the ACP turn settled as a normal reply with no errorMessage and provider failover / model fallback chains never fired — the session kept answering with the notice until the reset. The optional prefix word now allows internal hyphens (`[a-z][a-z-]*`) while staying letter-initial, so a leading dash still cannot open it; the start anchor, the 400-character cap and the retryable errorMessage classification are unchanged, pinned by seven new cases in the quota-notice tests.
+
 ## [1.19.0] - 2026-12-02
 
 ### Added

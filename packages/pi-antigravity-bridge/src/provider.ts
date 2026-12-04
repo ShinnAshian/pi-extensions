@@ -45,8 +45,9 @@ import { toAgyEffort, type AgyModelEntry } from "./models.js";
 import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js";
 import { SessionStore, type AgySession } from "./sessions.js";
 import { detectQuotaNotice, quotaErrorMessage, QUOTA_FALSE_ALARM_MESSAGE, type QuotaNotice } from "./quota-notice.js";
+import { authErrorMessage, detectAuthNotice, isAuthErrorMessage } from "./auth-state.js";
 import { redactText } from "./redact.js";
-import { loadConfig, type HandoffMode } from "./config.js";
+import { DEFAULT_ACP_DIGEST_MAX_CHARS, loadConfig, type HandoffMode } from "./config.js";
 import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-gate.js";
 import type { ApprovalDecision, ApprovalPayload, ApprovalParkApi } from "./mcp-server.js";
 import path from "node:path";
@@ -491,7 +492,7 @@ const DIGEST_MAX_CHARS = 8000;
  *  (scripts/probe-acp-context.mjs, 2026-11-24), so 24k is transport-safe
  *  and shrinks the newest-first partial-render hole. stream-json keeps
  *  DIGEST_MAX_CHARS: its digest rides inline under the prompt byte cap. */
-const ACP_DIGEST_MAX_CHARS = 24_000;
+const ACP_DIGEST_MAX_CHARS = DEFAULT_ACP_DIGEST_MAX_CHARS;
 
 /** ACP full-handoff cap: holds >200k tokens of English/code or CJK while
  *  staying strictly under ACP's 3 MiB outbound frame safety ceiling even for
@@ -511,8 +512,16 @@ export const STREAM_JSON_PROMPT_MARGIN = 4_096;
 	the silent-drop budget alongside the user's own prompt bytes. Returns
 	null when the budget is already exhausted (ship nothing rather than a
 	digest that would push the turn over the drop cap). */
-export function digestMaxCharsForEngine(engine: string, promptLength: number, handoff?: HandoffMode): number | null {
-	if (engine === "acp") return handoff === "full" ? ACP_FULL_HANDOFF_MAX_CHARS : ACP_DIGEST_MAX_CHARS;
+export function digestMaxCharsForEngine(
+	engine: string,
+	promptLength: number,
+	handoffOrMaxChars: HandoffMode | number = ACP_DIGEST_MAX_CHARS,
+	acpMaxChars: number = ACP_DIGEST_MAX_CHARS,
+): number | null {
+	if (engine === "acp") {
+		if (typeof handoffOrMaxChars === "number") return handoffOrMaxChars;
+		return handoffOrMaxChars === "full" ? ACP_FULL_HANDOFF_MAX_CHARS : acpMaxChars;
+	}
 	const budget = STREAM_JSON_PROMPT_CAP - promptLength - STREAM_JSON_PROMPT_MARGIN;
 	return budget > 0 ? Math.min(DIGEST_MAX_CHARS, budget) : null;
 }
@@ -2558,7 +2567,7 @@ async function runTurnDriver(
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				deps.log?.("turn-error", { reason: "dispatch-failed", error: msg }, "error");
-				finalize(stream, blocks, "error", err instanceof OutboundFrameBudgetError ? msg : `agy failed to start: ${msg}`);
+				finalize(stream, blocks, "error", err instanceof OutboundFrameBudgetError ? msg : isAuthErrorMessage(msg) ? authErrorMessage() : `agy failed to start: ${msg}`);
 				return;
 			}
 		}
@@ -2568,7 +2577,7 @@ async function runTurnDriver(
 		// agy's server-side prompt cache.
 		const fullHandoff = config.handoff === "full" && engine === "acp";
 		const wantDigest = (config.digest || fullHandoff || compactionHandoff || compactionResume) && !runTruncated;
-		const maxChars = digestMaxCharsForEngine(engine, promptBytes, config.handoff);
+		const maxChars = digestMaxCharsForEngine(engine, promptBytes, config.handoff, config.acp.digestMaxChars);
 		// A late delivery into a conversation agy already holds stays digest-less
 		// (the digest would re-send context agy has); into a fresh conversation
 		// (post-preempt rotation, #33) the late prompt is the FIRST thing agy
@@ -2712,7 +2721,7 @@ async function runTurnDriver(
 						const freshDigest = wantDigest
 							? buildContextDigestResult(context.messages, 0, {
 									bound: false,
-									maxChars: ACP_DIGEST_MAX_CHARS,
+									maxChars: config.acp.digestMaxChars,
 									end: run.runStart,
 									includeLast: compactionResume,
 								})
@@ -2778,7 +2787,7 @@ async function runTurnDriver(
 				// callId and stay consumed, as before).
 				for (const l of late) if (l.callId) deps.roundTrips.unclaim(l.callId);
 				deps.log?.("turn-error", { reason: "driver-start-failed", error: msg }, "error");
-				finalize(stream, blocks, "error", `agy failed to start: ${msg}`);
+				finalize(stream, blocks, "error", isAuthErrorMessage(msg) ? authErrorMessage() : `agy failed to start: ${msg}`);
 				return;
 			}
 		}
@@ -2938,6 +2947,13 @@ async function runTurnDriver(
 			finalize(stream, blocks, "error", msg);
 			return;
 		}
+		// Same strand as the quota notice: agy can settle a logged-out account
+		// as notice text with end_turn instead of a driver error.
+		if (detectAuthNotice(outcome.response)) {
+			deps.log?.("turn-error", { reason: "auth-expired" }, "error");
+			finalize(stream, blocks, "error", authErrorMessage());
+			return;
+		}
 	}
 	// Gap closer: the result landed while the turn was still live (reentry
 	// above), the turn ended, and the model never polled. Same strand, same
@@ -3040,32 +3056,58 @@ async function runTurnDriver(
 		(isContinuation && !digestDispatched && !ephemeral && deps.handoffRuntime?.mode.get(key) === "sync");
 	if (syncContract && !ephemeral) {
 		try {
-			const settleSync =
-				syncTurn ??
-				(() => {
-					const recon = new AcpHistorySync(context.messages, existing, {
+			const recon = syncTurn
+				? undefined
+				: new AcpHistorySync(context.messages, existing, {
 						continuation: isContinuation,
 						isBacklogShape: isBacklogUserShape,
 					});
+			// Only a moved prefix (context-hook rewrite mid-park) means the old
+			// conversation can no longer match the transcript. A steered
+			// continuation (new-user-during-turn) is NOT divergence: the steering
+			// carrier already delivered the steer into this conversation, so the
+			// terminal checkpoint stays correct and warm continuation survives.
+			// issue #40: patch by @rochecompaan, landed with the predicate
+			// narrowed from plan.kind !== resume to this single reason.
+			const divergedContinuation = recon !== undefined && recon.plan.reason === "changed-inflight-prefix";
+			let settleSync: AcpHistorySync;
+			let result: { settled: "terminal" } | { settled: "invalidated"; reason: string };
+			if (divergedContinuation) {
+				// The transcript diverged while the turn was parked (for example,
+				// a context-paging extension trimmed older turns before the
+				// continuation). This continuation still ran on the old ACP
+				// conversation, so stamping a terminal checkpoint for the trimmed
+				// transcript would pin subsequent turns to that stale conversation.
+				// Invalidate instead so the next user turn rebuilds fresh.
+				recon.invalidate(recon.plan.reason);
+				const convId = outcome.conversationId ?? existing?.conversationId ?? null;
+				if (convId) recon.adoptBinding(convId);
+				settleSync = recon;
+				result = { settled: "invalidated", reason: recon.plan.reason };
+			} else {
+				if (recon) {
 					recon.bound(key);
 					recon.dispatching();
-					return recon;
-				})();
-			const result = settleSync.finish(
-				{
-					// A late-start failure leaves the steer undelivered: a terminal
-					// checkpoint would claim it. Invalidate so the next turn re-plans
-					// and the rebuild re-ships the steer as the newest user entry.
-					ok: outcome.status === "OK" && !lateStartFailed,
-					conversationId: outcome.conversationId ?? null,
-					aborted: outcome.aborted,
-					promptAttempted: outcome.promptAttempted,
-					promptTerminal: outcome.promptTerminal,
-				},
-				blocks.partial,
-				context.messages,
-				existing?.conversationId,
-			);
+					settleSync = recon;
+				} else {
+					settleSync = syncTurn!;
+				}
+				result = settleSync.finish(
+					{
+						// A late-start failure leaves the steer undelivered: a terminal
+						// checkpoint would claim it. Invalidate so the next turn re-plans
+						// and the rebuild re-ships the steer as the newest user entry.
+						ok: outcome.status === "OK" && !lateStartFailed,
+						conversationId: outcome.conversationId ?? null,
+						aborted: outcome.aborted,
+						promptAttempted: outcome.promptAttempted,
+						promptTerminal: outcome.promptTerminal,
+					},
+					blocks.partial,
+					context.messages,
+					existing?.conversationId,
+				);
+			}
 			deps.log?.(
 				"sync-settle",
 				{
@@ -3136,7 +3178,7 @@ async function runTurnDriver(
 		return;
 	}
 	if (outcome.status === "ERROR") {
-		finalize(stream, blocks, "error", outcome.error ?? "agy turn failed");
+		finalize(stream, blocks, "error", (outcome.error && isAuthErrorMessage(outcome.error)) ? authErrorMessage() : outcome.error ?? "agy turn failed");
 		return;
 	}
 	if (blocks.textIdx === null && outcome.response) {

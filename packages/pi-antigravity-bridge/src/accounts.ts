@@ -242,7 +242,7 @@ function run(
 	opts: { input?: string; timeout?: number; windowsHide?: boolean; encoding?: string; maxBuffer?: number } = {},
 ): Promise<{ status: number | null; stdout: string; stderr: string; error?: Error }> {
 	return new Promise((resolve) => {
-		const child = spawn(cmd, args, { windowsHide: opts.windowsHide ?? true, timeout: opts.timeout });
+		const child = spawn(cmd, args, { windowsHide: true, timeout: opts.timeout });
 		let stdout = "";
 		let stderr = "";
 		child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
