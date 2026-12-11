@@ -21,6 +21,9 @@ import path from "node:path";
 
 export const LEAN_AGENT_NAME = "pi-bridge-lean";
 
+export const COMPACT_RETURN_SENTENCE =
+	"Batch related steps into one script; compute and filter inside the script and return only what the answer needs.";
+
 /** pi's seven default builtins, the direct-call surface under bridgeTools
  *  "all" on ACP (mirrors bridge-catalog PI_DEFAULT_TOOLS; kept in sync by
  *  the catalog tests). */

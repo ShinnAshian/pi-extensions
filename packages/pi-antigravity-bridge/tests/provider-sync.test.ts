@@ -26,8 +26,9 @@ import {
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
-import { ToolRoundTrips, createStreamSimple } from "../src/provider.js";
+import { ToolRoundTrips, createStreamSimple, SYSTEM_PROMPT_PREAMBLE, SYSTEM_PROMPT_UPDATE_PREAMBLE, hashSysPrompt } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
+import { measurePromptFrame, OUTBOUND_FRAME_BUDGET_BYTES } from "../src/acp/frame-pack.js";
 import type { StreamDriver, DriverTurnRequest } from "../src/driver.js";
 import type { DriverActivity, TurnHandle, TurnOutcome } from "../src/driver-types.js";
 
@@ -282,6 +283,84 @@ test("sync mode: warm conversation re-binds and ships the foreign delta as histo
 			assert.ok(block.text.includes("from other agent"), "the foreign exchange is the delta");
 			assert.ok(!block.text.includes("alpha-root"), "checkpoint-covered history stays out");
 			assert.ok(!block.text.includes("gamma-turn"), "the echoed assistant absorbed into the checkpoint");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: a changed prompt on a warm conversation ships one update block (issue #45)", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const SYS2 = "You are pi in plan mode. Read-only until the plan is approved.";
+		const h = harness([{ conversationId: "conv-1" }, { conversationId: "conv-1" }]);
+		try {
+			await runTurn(h, [user("alpha-root", 1)], SYS);
+			await runTurn(
+				h,
+				[user("alpha-root", 1), ownTurn("gamma-turn", 2), user("b", 3)],
+				SYS2,
+			);
+			const warm = h.requests[1]!;
+			const text = promptText(warm);
+			assert.ok(text.startsWith(SYSTEM_PROMPT_UPDATE_PREAMBLE), "the update block leads the warm prompt");
+			assert.ok(text.includes(SYS2));
+			assert.ok(!text.includes(SYSTEM_PROMPT_PREAMBLE), "the fresh preamble never rides an update");
+			const block = warm.contextBlock as { uri: string; text: string } | undefined;
+			assert.ok(block, "the history delta still ships beside the update");
+			await h.store.flush();
+			const record = await readRecord(h);
+			assert.equal(record.systemPromptUpdates, 1, "the settle claims the update");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: a load failure re-plans the prompt claim for the fresh conversation", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const SYS2 = "You are pi in plan mode. Read-only until the plan is approved.";
+		const h = harness([
+			{ conversationId: "conv-1", response: "gamma-turn", activities: [{ type: "text", delta: "gamma-turn" } as DriverActivity] },
+			{ conversationId: "conv-2", fireLoadFail: true },
+		]);
+		try {
+			await runTurn(h, [user("alpha-root", 1)], SYS);
+			// A warm continue with a changed prompt plans an update ship, but
+			// session/load dies: the swap dispatch is a fresh ship into conv-2
+			// and the settle must claim THAT plan. Keeping the bound plan would
+			// land the dead binding's update claim on the new conversation.
+			await runTurn(h, [user("alpha-root", 1), ownTurn("gamma-turn", 2), user("b", 3)], SYS2);
+			assert.equal(h.requests.length, 2, "one dispatch per turn (the fake ignores the swap input)");
+			const settle = h.logs.find((l) => l.event === "sync-settle");
+			assert.ok(settle, "the re-armed settle ran");
+			await h.store.flush();
+			const record = await readRecord(h);
+			assert.equal(record.conversationId, "conv-2");
+			assert.equal(record.systemPromptHash, hashSysPrompt(SYS2), "the settle claims the swap plan's hash");
+			assert.equal(record.systemPromptUpdates, 0, "the dead binding's update claim never lands");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: a rebuild (branch) reopens with the fresh preamble and the new prompt", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const SYS2 = "You are pi in plan mode. Read-only until the plan is approved.";
+		const h = harness([{ conversationId: "conv-1" }, { conversationId: "conv-2" }]);
+		try {
+			await runTurn(h, [user("alpha-root", 1)], SYS);
+			// A different root message moves the checkpoint prefix: rebuild into a
+			// fresh conversation carrying the whole history.
+			await runTurn(h, [user("branched-root", 1), user("b", 2)], SYS2);
+			const rebuilt = h.requests[1]!;
+			assert.ok(promptText(rebuilt).startsWith(SYSTEM_PROMPT_PREAMBLE), "a rebuild ships the fresh block");
+			assert.ok(promptText(rebuilt).includes(SYS2));
+			assert.ok(!promptText(rebuilt).includes(SYSTEM_PROMPT_UPDATE_PREAMBLE));
+			await h.store.flush();
+			const record = await readRecord(h);
+			assert.equal(record.conversationId, "conv-2");
+			assert.equal(record.systemPromptUpdates, 0, "a fresh conversation resets the update count");
 		} finally {
 			cleanup(h);
 		}
@@ -620,6 +699,42 @@ test("sync continuation: a mid-park steer still settles terminal and stays warm"
 			assert.equal(h.requests.length, 3);
 			assert.equal(h.requests[2]!.conversationId, "conv-1", "turn 3 continues warm on conv-1 after the steer");
 		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync mode: an image-heavy history packs under the frame budget instead of failing", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([{ conversationId: "conv-1" }]);
+		const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pack-stage-"));
+		const prevTmpdir = process.env.TMPDIR;
+		process.env.TMPDIR = stageRoot;
+		try {
+			const messages: Message[] = [];
+			for (let i = 0; i < 15; i++) {
+				messages.push({
+					role: "user",
+					content: [{ type: "image", data: Buffer.alloc(300 * 1024, i + 1).toString("base64"), mimeType: "image/png" }],
+					timestamp: i + 1,
+				} as Message);
+				messages.push(ownTurn(`r${i}`, i + 2));
+			}
+			messages.push(user("question", 9000));
+			await runTurn(h, messages, "");
+			const req = h.requests[0];
+			assert.ok(req, "the turn dispatched instead of refusing on the budget");
+			assert.ok(
+				measurePromptFrame({ prompt: req.prompt, images: req.images, contextBlock: req.contextBlock }) <= OUTBOUND_FRAME_BUDGET_BYTES,
+				"the dispatched frame fits the budget",
+			);
+			assert.ok((req.images?.length ?? 0) > 0, "the newest screenshots still ride inline");
+			assert.ok(req.contextBlock?.text.includes("stagedPath"), "offloaded history images point at their staged file");
+			assert.ok(!h.logs.some((l) => l.event === "turn-error"), "no budget refusal was logged");
+		} finally {
+			if (prevTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = prevTmpdir;
+			fs.rmSync(stageRoot, { recursive: true, force: true });
 			cleanup(h);
 		}
 	});

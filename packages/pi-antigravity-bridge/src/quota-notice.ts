@@ -40,6 +40,19 @@ export function detectQuotaNotice(response: string): QuotaNotice | undefined {
 export const QUOTA_FALSE_ALARM_MESSAGE =
 	"agy rate limit notice, but /usage still shows quota for this model: the agy conversation was most likely too large for the upstream model. The conversation binding was cleared; retry to continue in a fresh conversation (run /compact first if the session is large).";
 
+// Signature shared by every known agy copy (Individual, Third-party). Only
+// this stricter form may reclassify a turn that ran thought/tool activity,
+// where a loose "quota reached" sentence is far likelier to be real prose.
+const STRICT_SIGNATURE = /upgrade your subscription to increase your limits/i;
+
+/** Strict variant of detectQuotaNotice: same shape gate plus the agy notice
+ *  signature. Used for turns with thought/tool activity. */
+export function detectStrictQuotaNotice(response: string): QuotaNotice | undefined {
+	const notice = detectQuotaNotice(response);
+	if (!notice) return undefined;
+	return STRICT_SIGNATURE.test(response) ? notice : undefined;
+}
+
 /** Retryable-classified pi errorMessage for a detected notice. */
 export function quotaErrorMessage(notice: QuotaNotice): string {
 	const reset = notice.resetsIn ? `; resets in ${notice.resetsIn}` : "";

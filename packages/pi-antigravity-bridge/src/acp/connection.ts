@@ -16,6 +16,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { frameCarriesUsage } from "./events.js";
+import { buildPromptBlocks } from "./frame-pack.js";
 import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
 import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.js";
@@ -386,24 +387,9 @@ export class AcpConnection {
 		images: Array<{ data: string; mimeType: string }> = [],
 		contextBlock?: { uri: string; text: string },
 	): Promise<{ stopReason: string; usage?: AgyUsage }> {
-		// Block order: images, then the embedded-context resource (pi-side
-		// digest), then the text question last (it refers to everything before
-		// it). Shapes per the ACP v1 content-block schema; embeddedContext is
-		// advertised in promptCapabilities (verified run 5).
-		const blocks: Array<Record<string, unknown>> = [
-			...images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType })),
-		];
-		if (contextBlock) {
-			blocks.push({
-				type: "resource",
-				resource: {
-					uri: contextBlock.uri,
-					mimeType: "text/markdown",
-					text: contextBlock.text,
-				},
-			});
-		}
-		blocks.push({ type: "text", text });
+		// Block order and the resource wrapper live in frame-pack so the byte
+		// budget measures exactly what goes on the wire.
+		const blocks = buildPromptBlocks(text, images, contextBlock);
 		const result = (await this.request("session/prompt", {
 			sessionId,
 			prompt: blocks,

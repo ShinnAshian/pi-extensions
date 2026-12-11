@@ -87,6 +87,7 @@ import {
 	type AgyQuotaReport,
 	type QuotaModalAction,
 } from "../src/usage.js";
+import { fetchAgyAccount, formatAgyAccountLine } from "../src/account.js";
 import { artifactOpenCommand, listAgyArtifacts } from "../src/artifacts.js";
 import { showArtifactsBrowser } from "../src/artifacts-ui.js";
 import { listAgyTasks, tailAgyTaskLog } from "../src/tasks.js";
@@ -138,6 +139,7 @@ import {
 	TOOL_INFO_TOOL_NAME,
 	bridgeCallToolDef,
 	bridgeToolInfoDef,
+	bridgeCatalogSplit,
 	bridgedPiTools,
 	formatBridgeToolInfo,
 	parseBridgeCallRequest,
@@ -146,6 +148,7 @@ import {
 	codemodeNestedTools,
 	serializeToolSchema,
 } from "../src/bridge-catalog.js";
+import { DIRECT_TOOLS_FILE, readDirectTools, resolveDirectToolExtras } from "../src/direct-tools.js";
 import { Type } from "typebox";
 import { patchStatus, restorePatch } from "../src/patch-cleanup.js";
 import { withDialogLock } from "../src/dialog-lock.js";
@@ -686,10 +689,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// task logs and wakes the model when they go quiet. One watcher per
 	// conversation; armed/settled pi entries survive /resume so a reload
 	// mid-watch re-arms instead of losing the completion notice.
-	const backgroundWatchers = new Map<string, BackgroundWatchHandle>();
+	const backgroundWatchers = new Map<string, { handle: BackgroundWatchHandle; armedAt: number }>();
 	let backgroundWatchDisposed = false;
+	const persistSettledTwin = (conversationId: string, armedAt: number, taskIds: number[]): void => {
+		try {
+			pi.appendEntry<BackgroundWatchEntry>("agy-background-watch", { kind: "settled", conversationId, armedAt, settledAt: Date.now(), taskIds });
+		} catch { /* best-effort */ }
+	};
 	const sendTaskWake = (content: string): void => {
 		if (backgroundWatchDisposed) return;
+		if (!loadConfig().backgroundWatch) return; // kill switch silences even an already-running watch
 		try {
 			// Custom message at user-role authority: redact secrets, banner and
 			// liveness-only wording come from buildTaskWakeContent.
@@ -699,8 +708,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		}
 	};
 	const armConversationWatcher = (conversationId: string, turnStartMs: number, opts?: { armedAt?: number; recordArmed?: boolean }): void => {
+		if (!loadConfig().backgroundWatch) return;
 		const conversationDir = agyConversationDir(engine, conversationId);
-		backgroundWatchers.get(conversationId)?.stop();
+		// A superseded watch stops without settling (stop() never calls
+		// onSettle), so its armed record needs the twin here or it re-arms
+		// forever (issue #53 orphan-armed gap).
+		const superseded = backgroundWatchers.get(conversationId);
+		if (superseded && !superseded.handle.stopped) {
+			superseded.handle.stop();
+			persistSettledTwin(conversationId, superseded.armedAt, []);
+		}
 		const armedAt = opts?.armedAt ?? Date.now();
 		if (opts?.recordArmed !== false) {
 			try {
@@ -713,15 +730,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			turnStartMs,
 			listTasks: listAgyTasks,
 			tail: tailAgyTaskLog,
-			onSettle: (result) => {
-				try {
-					pi.appendEntry<BackgroundWatchEntry>("agy-background-watch", { kind: "settled", conversationId, armedAt, settledAt: Date.now(), taskIds: result.taskIds });
-				} catch { /* best-effort */ }
-			},
+			onSettle: (result) => persistSettledTwin(conversationId, armedAt, result.taskIds),
 			sendWake: sendTaskWake,
 			log: fileLog.log.bind(fileLog),
 		});
-		backgroundWatchers.set(conversationId, handle);
+		backgroundWatchers.set(conversationId, { handle, armedAt });
 	};
 	// Reload resume: pi wipes extension module state on /new, /resume, /fork
 	// and /reload while the agy-side task keeps running. Armed records without
@@ -734,7 +747,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					records.push({ customType: e.customType, data: (e as { data?: unknown }).data });
 				}
 			}
-			for (const plan of rearmPlansFromEntries(records)) {
+			const { plans, expired } = rearmPlansFromEntries(records);
+			if (!loadConfig().backgroundWatch) {
+				// Opt-out (issue #53): no watcher will ever run, so every unpaired
+				// armed record gets its settled twin instead of churning through
+				// re-arm planning on every session start.
+				for (const plan of [...expired, ...plans]) persistSettledTwin(plan.conversationId, plan.armedAt, []);
+				return;
+			}
+			for (const plan of expired) persistSettledTwin(plan.conversationId, plan.armedAt, []);
+			for (const plan of plans) {
 				if (!backgroundWatchers.has(plan.conversationId)) {
 					armConversationWatcher(plan.conversationId, plan.turnStartMs, { armedAt: plan.armedAt, recordArmed: false });
 					fileLog.log("background-watch-rearm", { conversation: plan.conversationId, armedAt: plan.armedAt }, "info");
@@ -757,7 +779,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const pendingExternalCompression = new Set<string>();
 	pi.on("session_shutdown", () => {
 		backgroundWatchDisposed = true;
-		for (const handle of backgroundWatchers.values()) handle.stop();
+		for (const watch of backgroundWatchers.values()) watch.handle.stop();
 		backgroundWatchers.clear();
 		pendingCompactionHandoff.clear();
 		pendingExternalCompression.clear();
@@ -921,6 +943,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		gateUnavailable: () => gateUnavailable,
 		pendingCompactionHandoff,
 		hasActiveTool: (name) => pi.getActiveTools().includes(name),
+		catalogHasTool: (name) => getBridgeTools().some((tool) => tool.name === name),
 		engine,
 		onQuotaExhausted: handleQuotaRotation,
 		leanAgent,
@@ -946,6 +969,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			id: m.id,
 			name: m.name,
 			api: m.api,
+			label: m.label,
 			reasoning: m.reasoning,
 			thinkingLevelMap: m.thinkingLevelMap,
 			input: m.input,
@@ -966,6 +990,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		driver,
 		acpDriver,
 		engine,
+		leanAgent,
 		getMcpPort: () => mcpHandle?.port ?? null,
 	streamIsolated: streamHome.isolated,
 		bridgeTools: getBridgeTools,
@@ -1286,16 +1311,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			const mode = cfg.bridgeTools;
 			const authorized = getBridgeTools();
 			const codemode = resolveCodemodeCatalog(authorized, cfg);
-			const { direct, proxied } = partitionBridgeTools(authorized);
-			const directDefs = codemode
-				? codemode.direct
-				: direct.map((t) => ({
-						name: t.name,
-						description: t.description ?? t.name,
-						inputSchema: serializeToolSchema(t.parameters),
-					}));
-			const tools = directDefs;
-			const proxiedForInfo = leanAgent ? authorized : codemode ? codemode.proxied : proxied;
+			const extras = resolveDirectToolExtras(engine, leanAgent);
+			const split = bridgeCatalogSplit(authorized, { mode, lean: leanAgent, extras });
+			const directDefs = codemode ? [...codemode.direct] : [...split.directDefs];
+			const tools = [...directDefs];
+			const proxiedForInfo = leanAgent ? authorized : codemode ? codemode.proxied : split.proxiedForInfo;
 			if (mode !== "none" && proxiedForInfo.length > 0) {
 				tools.push(bridgeToolInfoDef(proxiedForInfo), bridgeCallToolDef());
 			}
@@ -1319,6 +1339,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					required: ["callId"],
 				},
 			});
+			if (extras.size > 0 && mode !== "codemode") {
+				// agy acp silently drops large tool declarations over its per-model
+				// byte budget (fc95fd3), so the FULL tools/list size is the number a
+				// user needs when an extra or a default goes missing. Measured here,
+				// after every def is pushed; info-level, so /agy doctor also carries
+				// the size for users who never run with AGY_DEBUG.
+				fileLog.log("direct-tools-promoted", { extras: [...extras], directTools: directDefs.length, declarationBytes: Buffer.byteLength(JSON.stringify(tools)) }, "info");
+			}
 			return tools;
 		};
 		// activate_skill never round-trips through pi: the bridge answers it
@@ -1339,7 +1367,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (name === TOOL_INFO_TOOL_NAME) {
 				const authorized = getBridgeTools();
 				const codemode = resolveCodemodeCatalog(authorized);
-				const proxied = leanAgent ? authorized : codemode ? codemode.proxied : partitionBridgeTools(authorized).proxied;
+				const proxied = codemode
+					? (leanAgent ? authorized : codemode.proxied)
+					: bridgeCatalogSplit(authorized, {
+						mode: loadConfig().bridgeTools,
+						lean: leanAgent,
+						extras: resolveDirectToolExtras(engine, leanAgent),
+					}).proxiedForInfo;
 				return Promise.resolve(formatBridgeToolInfo(proxied, args.names));
 			}
 			const dispatchPiTool = (targetName: string, targetArgs: Record<string, unknown>) =>
@@ -1589,6 +1623,8 @@ interface AgyCommandCtx {
 	acpDriver: AcpDriver;
 	/** Engine latched at extension load (see the provider wiring note). */
 	engine: Engine;
+	/** Lean latch (engine acp + opt-in), same lifetime as engine. */
+	leanAgent: boolean;
 	getMcpPort: () => number | null;
 	/** stream-json MCP-home isolation state (issue #14): false when the CLI
 	 *  refused --gemini_dir or a sandbox override kept the legacy path. */
@@ -1636,6 +1672,35 @@ function handoffPatch(mode: HandoffUiMode): { digest: boolean; handoff: HandoffM
 	return mode === "off" ? { digest: false, handoff: "digest" } : { digest: true, handoff: mode };
 }
 
+/** Doctor line for direct-tools.txt: which names are live, which ignored and
+ *  why (the file is a silent no-op in four ways: lean, stream-json, codemode
+ *  mode, inactive names), and the apply-on-reload semantics. */
+function doctorDirectToolsLines(ctx: AgyCommandCtx): string[] {
+	const names = [...readDirectTools()];
+	if (names.length === 0) return [];
+	if (ctx.engine !== "acp") return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive on stream-json (ACP-only)`];
+	if (ctx.leanAgent) return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive under lean agent`];
+	if (loadConfig().bridgeTools === "codemode") return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive in codemode mode (the catalog is codemode-only)`];
+	const authorized = ctx.bridgeTools();
+	const live: string[] = [];
+	const ignored: string[] = [];
+	for (const name of names) {
+		if (name === "codemode") ignored.push("codemode (stays proxied, issue #57)");
+		else if (authorized.some((tool) => tool.name === name)) live.push(name);
+		else ignored.push(`${name} (not active in pi)`);
+	}
+	// The one number a user needs when agy silently drops a declaration over
+	// its per-model byte budget (fc95fd3): the full direct-catalog size.
+	const { directDefs } = bridgeCatalogSplit(authorized, { mode: loadConfig().bridgeTools, lean: ctx.leanAgent, extras: resolveDirectToolExtras(ctx.engine, ctx.leanAgent) });
+	const size = `direct declarations ${Buffer.byteLength(JSON.stringify(directDefs))} bytes`;
+	const parts = [
+		live.length > 0 ? `live: ${live.join(", ")}` : "no live names",
+		ignored.length > 0 ? `ignored: ${ignored.join(", ")}` : "",
+		size,
+	].filter(Boolean).join("; ");
+	return [`  direct-tools:  ${parts} (edits apply on the next conversation or /reload)`];
+}
+
 function settingsRows(ctx: AgyCommandCtx): string[] {
 	const config = loadConfig();
 	const perm = config.skipPermissions ? "auto-approved (DANGEROUS)" : "prompt (hangs in -p)";
@@ -1653,6 +1718,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("permissions:", perm),
 		row("AskAntigravity tool:", config.askTool ? "on" : "off"),
 		row("Web tools:", config.webTools ? "on" : "off"),
+		row("Background watch:", config.backgroundWatch ? "on" : "off"),
 		row("Image tool:", config.imageTool ? "on" : "off"),
 		row(
 			"Accounts:",
@@ -1803,7 +1869,18 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				const engine = ctx.engine;
 				const snap = (engine === "acp" ? ctx.acpDriver : ctx.driver).snapshot();
 				const port = ctx.getMcpPort();
-				const rawCliCheck = await checkAgyCliVersion(resolveAgyBinary());
+				const bin = resolveAgyBinary();
+				ui?.setStatus("agy-doctor", "checking agy account…");
+				let rawCliCheck: Awaited<ReturnType<typeof checkAgyCliVersion>>;
+				let account: Awaited<ReturnType<typeof fetchAgyAccount>>;
+				try {
+					[rawCliCheck, account] = await Promise.all([
+						checkAgyCliVersion(bin),
+						fetchAgyAccount(bin),
+					]);
+				} finally {
+					ui?.setStatus("agy-doctor", undefined);
+				}
 				const cliFloor = engine === "acp" ? MIN_AGY_ACP_VERSION : MIN_AGY_VERSION;
 				const cliCheck = rawCliCheck.status === "ok" || rawCliCheck.status === "unsupported"
 					? agyVersionVerdict(rawCliCheck.raw, cliFloor)
@@ -1816,13 +1893,17 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						? [`  codemode:      pure=${config.codemodePure} direct=[${config.codemodeDirectTools.join(", ")}] inlineBudget=${config.codemodeInlineBudget} rotateOnCompress=${config.rotateOnContextCompression}`]
 						: []),
 					...(config.bridgeTools === "codemode" && !pi.getActiveTools().includes("codemode")
-						? ["  bridge:        codemode tool INACTIVE in pi; the engine sees an all-mode catalog without the codemode note. Activate with --tools codemode or the defaultTools setting."]
-						: []),
+						? ["  bridge:        codemode tool INACTIVE in pi; the engine sees a catalog without ACP's direct builtins or the codemode note. Activate with --tools codemode or the defaultTools setting."]
+						: config.bridgeTools === "all" && !ctx.bridgeTools().some((tool) => tool.name === "codemode")
+							? ["  bridge:        codemode inactive or session-hidden (pi registers it inactive by default); the engine catalog has no codemode tool. --tools codemode or the defaultTools setting adds the script batch surface."]
+							: []),
+					...doctorDirectToolsLines(ctx),
 					`  driver:        ${snap.state}${snap.pid ? ` pid=${snap.pid}` : ""}${snap.conversationId ? ` session=${snap.conversationId.slice(0, 8)}` : ""}`,
 					`  driver stats:  spawns=${snap.stats.spawns} turns=${snap.stats.turns} reused=${snap.stats.reused} recycles=${snap.stats.recycles}${snap.stats.lastRecycleReason ? ` (last: ${snap.stats.lastRecycleReason})` : ""}`,
 					`  sessions:      ${ctx.store.size} bound`,
 					`  models:        ${ctx.entries.length} ${ctx.usingFallback ? "FALLBACK (agy models failed)" : "discovered"}`,
 					`  agy cli:       ${describeAgyVersionCheck(cliCheck)} (min ${cliFloor})`,
+					`  account:       ${formatAgyAccountLine(account)}`,
 					`  config:        ${configPath()}`,
 					`  logs:          ${logsDir()} (attach recent days' files when reporting issues; set AGY_DEBUG=1 to capture details)`,
 				];
@@ -2153,12 +2234,12 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					);
 					if (val === "codemode" && !pi.getActiveTools().includes("codemode")) {
 						ui?.notify(
-							"pi's codemode tool is inactive, so the engine sees an all-mode catalog and no codemode note. Activate it first: --tools codemode, the defaultTools setting, or /tools.",
+							"pi's codemode tool is inactive, so the engine sees a catalog without ACP's direct builtins and no codemode note. Activate it first: --tools codemode, the defaultTools setting, or /tools.",
 							"warning",
 						);
 					}
 				} else {
-					ui?.notify(`bridge: ${loadConfig().bridgeTools}\nusage: /agy bridge all|mcp|codemode|none\n  all: active pi tools except the core builtins (ACP declares the seven defaults directly; pi 1.x builtin MCP and tool_search tools bridge on both engines). mcp: active pi-mcp-adapter tools, pi 1.x builtin MCP and tool_search tools + skills. codemode: the codemode tool + info/call pair only (pi's codemode tool must be active; without it this behaves like all, minus ACP's direct builtins). none: no pi tools (an active approval gate still runs the listener gate-only).`, "info");
+					ui?.notify(`bridge: ${loadConfig().bridgeTools}\nusage: /agy bridge all|mcp|codemode|none\n  all: active pi tools except the core builtins, plus codemode when pi has it active (ACP declares the seven defaults directly; pi 1.x builtin MCP and tool_search tools and codemode bridge through the info/call pair on both engines). mcp: active pi-mcp-adapter tools, pi 1.x builtin MCP and tool_search tools + skills. codemode: the codemode tool + info/call pair only (pi's codemode tool must be active; without it this behaves like all, minus ACP's direct builtins). none: no pi tools (an active approval gate still runs the listener gate-only).`, "info");
 				}
 				return;
 			}
@@ -2175,6 +2256,9 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					if (val === "hide") ctx.hiddenBridgeTools.add(name);
 					else ctx.hiddenBridgeTools.delete(name);
 					ui?.notify(`${name}: ${val === "hide" ? "hidden from Antigravity" : "visible if active in Pi"}. No MCP config changed.`, "info");
+					if (val === "hide" && name !== "codemode" && pi.getActiveTools().includes(name) && ctx.bridgeTools().some((tool) => tool.name === "codemode")) {
+						ui?.notify(`${name} stays reachable from codemode scripts (they run pi-side past this hide); hide codemode too to close that path.`, "info");
+					}
 				} else {
 					ui?.notify(`Exposed active Pi tools: ${ctx.bridgeTools().map((tool) => tool.name).join(", ") || "(none)"}\nHidden in this session: ${[...ctx.hiddenBridgeTools].join(", ") || "(none)"}\n/agy tools hide|show <exact Pi tool name> | reset\nUse Pi's /mcp or pi.setActiveTools() to change the underlying active tools.`, "info");
 				}
@@ -2388,7 +2472,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					const next = saveConfig({ systemPrompt: val === "on" });
 					ui?.notify(
 						next.systemPrompt
-							? "system-prompt on. pi's system prompt (incl. global and project AGENTS.md) is prepended to the first prompt of each new agy conversation. Existing conversations keep the version they started with."
+							? "system-prompt on. pi's system prompt (incl. global and project AGENTS.md) is prepended to the first prompt of each new agy conversation; on ACP a mid-session prompt change ships one update block to the bound conversation. stream-json conversations keep the version they started with (the staged agent file is per process)."
 							: "system-prompt off. agy runs on its own system prompt; pi instructions and AGENTS.md files are not sent.",
 						"info",
 					);
@@ -2594,7 +2678,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			id: "bridge",
 			label: "Bridge tools",
 			description:
-				"Which pi tools the MCP bridge exposes to agy. all (default): every pi tool except the core builtins; pi 1.x builtin MCP and tool_search tools ride the proxied pair on both engines, and on ACP the builtins (read, ls, grep, find, edit, write, bash) are declared directly so long commands ride the poll machinery. mcp: pi-mcp-adapter tools, pi 1.x builtin MCP and tool_search tools + skills. codemode: the codemode tool + info/call pair only (pi's codemode tool must be active, e.g. --tools codemode). none: no pi tools (an active approval gate still runs the listener gate-only).",
+				"Which pi tools the MCP bridge exposes to agy. all (default): every pi tool except the core builtins, plus codemode when pi has it active; pi 1.x builtin MCP and tool_search tools and codemode ride the proxied pair on both engines, and on ACP the builtins (read, ls, grep, find, edit, write, bash) are declared directly so long commands ride the poll machinery. mcp: pi-mcp-adapter tools, pi 1.x builtin MCP and tool_search tools + skills. codemode: the codemode tool + info/call pair only (pi's codemode tool must be active, e.g. --tools codemode). none: no pi tools (an active approval gate still runs the listener gate-only).",
 			currentValue: config.bridgeTools,
 			values: ["all", "mcp", "codemode", "none"],
 		},
@@ -2618,7 +2702,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			id: "system-prompt",
 			label: "System prompt",
 			description:
-				"Prepend pi's system prompt (incl. AGENTS.md files) to the first prompt of each new agy conversation.",
+				"Prepend pi's system prompt (incl. AGENTS.md files) to new agy conversations; on ACP, mid-session changes ship as update blocks.",
 			currentValue: config.systemPrompt ? "on" : "off",
 			values: ["on", "off"],
 		},
@@ -2690,15 +2774,12 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 								...pending.acp,
 								sessionTimeoutMs: Number(newValue),
 							};
+						} else if (id === "acp-lean-agent") {
+							pending.acp = { ...pending.acp, leanAgent: newValue === "on" };
 						} else if (id === "acp-session-retry") {
 							pending.acp = {
 								...pending.acp,
 								sessionRetryOnTimeout: newValue === "on",
-							};
-						} else if (id === "acp-lean-agent") {
-							pending.acp = {
-								...pending.acp,
-								leanAgent: newValue === "on",
 							};
 						}
 					},
@@ -2779,6 +2860,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 		}
 		return;
 	}
+
 }
 
 /** The engine-pick modal shared by /agy engine (no args) and the settings
