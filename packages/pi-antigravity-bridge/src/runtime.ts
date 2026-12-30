@@ -35,6 +35,11 @@ import { SessionStore, type AgySession } from "./sessions.ts";
 
 const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
 const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
+const REALM_VERSION_KEY = Symbol.for("pi-antigravity-bridge.realm.version");
+/** Bump whenever BridgeRealm or RealmSession changes shape/behavior so a hot
+ *  /reload across bridge versions replaces any stale globalThis Realm instance
+ *  left behind by an older release instead of reusing it. */
+const REALM_VERSION = 2;
 const PENDING_FORK_TTL_MS = 30_000;
 
 interface PendingForkEntry {
@@ -136,15 +141,20 @@ const SEVERAL_TURNS =
 
 class Realm implements BridgeRealm {
 	readonly [REALM_BRAND] = true;
+	readonly [REALM_VERSION_KEY] = REALM_VERSION;
 	#store: SessionStore | undefined;
 	readonly #members = new Set<Member>();
 	readonly #claims = new WeakMap<AbortSignal, Member>();
 	readonly #pendingForks = new Map<string, PendingForkEntry>();
 	#starting: Promise<McpStartResult> | null = null;
 	#server: McpServerHandle | null = null;
-	#closing: Promise<void> = Promise.resolve();
+	#closing: Promise<void>;
 	#approvalGateTools: "changes" | "all" = "changes";
 	#codemodeNativePolicy: CodemodePolicyState | null = null;
+
+	constructor(priorTeardown: Promise<void> = Promise.resolve()) {
+		this.#closing = priorTeardown.catch(() => {});
+	}
 
 	setApprovalGateTools(gateTools: "changes" | "all"): void {
 		this.#approvalGateTools = gateTools;
@@ -391,15 +401,40 @@ function refusedStream(model: Model<Api>, message: string): AssistantMessageEven
 	return stream;
 }
 
+interface LegacyRealmLike {
+	store?: { flush?: () => void };
+	dispose?: () => Promise<void> | void;
+}
+
 function isRealm(value: unknown): value is Realm {
 	return typeof value === "object" && value !== null && Reflect.get(value, REALM_BRAND) === true;
 }
 
-/** This realm's bridge runtime, created on first use. */
+function isCurrentRealm(value: unknown): value is Realm {
+	return isRealm(value) && Reflect.get(value, REALM_VERSION_KEY) === REALM_VERSION;
+}
+
+/** This realm's bridge runtime, created on first use. Replaces any stale
+ *  Realm left on globalThis by an older bridge version before a /reload,
+ *  chaining its teardown before the new listener starts. */
 export function bridgeRealm(): BridgeRealm {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
-	if (isRealm(existing)) return existing;
-	const realm = new Realm();
+	if (isCurrentRealm(existing)) return existing;
+	let priorTeardown: Promise<void> = Promise.resolve();
+	if (isRealm(existing)) {
+		const legacy = existing as unknown as LegacyRealmLike;
+		try {
+			legacy.store?.flush?.();
+		} catch {
+			/* best-effort */
+		}
+		try {
+			priorTeardown = Promise.resolve(legacy.dispose?.()).catch(() => {});
+		} catch {
+			/* best-effort */
+		}
+	}
+	const realm = new Realm(priorTeardown);
 	Reflect.set(globalThis, REALM_KEY, realm);
 	return realm;
 }

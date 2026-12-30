@@ -439,3 +439,57 @@ test("an approval park with no streaming antigravity turn denies with the delega
 		await s1.leave();
 	}
 });
+
+test("bridgeRealm replaces a stale older-version Realm on globalThis and chains its teardown", async () => {
+	withTmpAgentDir();
+	const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
+	const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
+	let flushed = false;
+	let disposeResolved = false;
+	let releaseDispose!: () => void;
+	const disposeGate = new Promise<void>((resolve) => {
+		releaseDispose = () => {
+			disposeResolved = true;
+			resolve();
+		};
+	});
+	// Simulate a pre-v1.24 Realm (branded, no version symbol, missing newer methods).
+	const staleLegacyRealm = {
+		[REALM_BRAND]: true,
+		store: {
+			flush() {
+				flushed = true;
+			},
+		},
+		dispose() {
+			return disposeGate;
+		},
+	};
+	Reflect.set(globalThis, REALM_KEY, staleLegacyRealm);
+
+	const fresh = bridgeRealm();
+	assert.notEqual(fresh, staleLegacyRealm);
+	assert.equal(flushed, true);
+	assert.equal(typeof fresh.setApprovalGateTools, "function");
+	assert.equal(typeof fresh.clearForks, "function");
+	assert.equal(typeof fresh.setCodemodeNativePolicy, "function");
+	// Subsequent calls reuse the upgraded current realm.
+	assert.equal(bridgeRealm(), fresh);
+
+	const s1 = fresh.join({
+		sessionId: () => "sess-upgraded",
+		streamSimple: makeStream("ok"),
+		hasActiveTurn: () => false,
+		conversationId: () => undefined,
+	});
+	assert.equal(typeof s1.claim, "function");
+	const attachPromise = s1.attachBridge(makeDeps("upgraded_tool"), () => {});
+	await new Promise((r) => setTimeout(r, 30));
+	// New listener waits until legacy teardown finishes.
+	assert.equal(disposeResolved, false);
+	releaseDispose();
+	const attached = await attachPromise;
+	assert.equal(attached.ok, true);
+	assert.equal(disposeResolved, true);
+	await s1.leave();
+});
