@@ -9,7 +9,7 @@
  *  Self-contained (no private subpath imports from pi-coding-agent) so Pi
  *  upgrades cannot break it. */
 
-import type { BridgeToolInfo } from "./bridge-catalog.js";
+import type { BridgeToolInfo } from "./bridge-catalog.ts";
 
 const CHARS_PER_TOKEN = 4;
 const DEFAULT_INLINE_BUDGET = 4000;

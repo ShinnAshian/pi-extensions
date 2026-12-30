@@ -15,7 +15,7 @@ import {
 	saveCurrentAccount,
 	switchAccount,
 	type KeyringBackend,
-} from "../src/accounts.js";
+} from "../src/accounts.ts";
 
 const dirs: string[] = [];
 

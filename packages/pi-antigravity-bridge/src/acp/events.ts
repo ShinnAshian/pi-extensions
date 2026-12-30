@@ -14,7 +14,7 @@
 //   - available_commands_update { availableCommands: [...] }
 // Exact turn usage is read from PromptResponse by the connection.
 
-import { StreamSanitizer, sanitizeSystemMessage } from "../stream-sanitizer.js";
+import { StreamSanitizer, sanitizeSystemMessage } from "../stream-sanitizer.ts";
 
 export { StreamSanitizer, sanitizeSystemMessage };
 
@@ -36,8 +36,8 @@ export type MappedUpdate =
 	| { kind: "thought"; delta: string }
 	| { kind: "usage"; used: number }
 	| { kind: "tool_start"; toolCallId: string; name: string; args: Record<string, unknown>; diff?: AcpEditDiff; mcpServer?: string }
-	| { kind: "tool_done"; toolCallId: string; output?: string; diff?: AcpEditDiff; mcpServer?: string }
-	| { kind: "tool_error"; toolCallId: string; message: string; mcpServer?: string }
+	| { kind: "tool_done"; toolCallId: string; output?: string; exitCode?: number; diff?: AcpEditDiff; mcpServer?: string }
+	| { kind: "tool_error"; toolCallId: string; message: string; exitCode?: number; mcpServer?: string }
 	| { kind: "replay_user" }
 	| null;
 
@@ -88,21 +88,31 @@ export function mapUpdate(update: unknown): MappedUpdate {
 				// under a different id that reports its own lifecycle. Track
 				// effects, not ids: drop the echo instead of rendering a bogus
 				// failure next to a successful edit.
-				const raw = stringField(u.rawOutput);
+				const raw = acpRawOutputText(u.rawOutput);
 				if (raw?.includes("approved but never executed")) return null;
+				const exitCode = acpRawOutputExitCode(u.rawOutput);
 				const mcpServer = stringField(recordField(recordField(u._meta).mcp).server) ?? leanMcpTool(u)?.server ?? nativeMcpTool(u)?.server;
-				return { kind: "tool_error", toolCallId: id, message: raw ?? "tool failed", ...(mcpServer ? { mcpServer } : {}) };
+				const message = contentText(u.content) ?? raw ?? (exitCode !== undefined ? `Command exited with code ${exitCode}.` : "tool failed");
+				return {
+					kind: "tool_error",
+					toolCallId: id,
+					message,
+					...(exitCode !== undefined ? { exitCode } : {}),
+					...(mcpServer ? { mcpServer } : {}),
+				};
 			}
 			if (u.status === "completed") {
 				// content[] first (edits carry their diff there); rawOutput alone is
 				// often just the server's display title, not the result (probe
 				// 2026-09-03: completed MCP call, rawOutput "Call bridge_echo").
 				const diff = contentDiff(u.content);
+				const exitCode = acpRawOutputExitCode(u.rawOutput);
 				const mcpServer = stringField(recordField(recordField(u._meta).mcp).server) ?? leanMcpTool(u)?.server ?? nativeMcpTool(u)?.server;
 				return {
 					kind: "tool_done",
 					toolCallId: id,
-					output: contentText(u.content) ?? stringField(u.rawOutput),
+					output: contentText(u.content) ?? acpRawOutputText(u.rawOutput),
+					...(exitCode !== undefined ? { exitCode } : {}),
 					...(mcpServer ? { mcpServer } : {}),
 					...(diff ? { diff } : {}),
 				};
@@ -133,8 +143,9 @@ function nativeMcpTool(update: Record<string, unknown>): { name: string; server:
 	return match ? { server: match[1]!, name: match[2]! } : undefined;
 }
 
-/** Lean-agent frames (excludeDefaultComponents agents): the model's only tool
- *  is the generic call_mcp_tool wrapper and the real call hides in
+/** Lean-agent frames (excludeDefaultComponents agents): the pi-bridge tool is
+ *  the generic call_mcp_tool wrapper (the lean agent's only declared native
+ *  tool is read_file, issue #89) and the real call hides in
  *  rawInput {ServerName, ToolName, Arguments} — no _meta.mcp, no
  *  mcp_<server>_<tool> name. Without this unwrap the pi-bridge display
  *  filter, poll folding and round-trip tracking all miss the call
@@ -183,6 +194,20 @@ function contentText(content: unknown): string | undefined {
 		if (typeof inner.text === "string" && inner.text.length > 0) parts.push(inner.text);
 	}
 	return parts.length > 0 ? parts.join("\n") : undefined;
+}
+
+/** Text from rawOutput: either a plain string or the run_command result
+ *  object ({output, exit_code}) captured in probe-logs/acp-usage-traffic.jsonl. */
+function acpRawOutputText(rawOutput: unknown): string | undefined {
+	const direct = stringField(rawOutput);
+	if (direct) return direct;
+	const rec = recordField(rawOutput);
+	return stringField(rec.output) ?? stringField(rec.text);
+}
+
+function acpRawOutputExitCode(rawOutput: unknown): number | undefined {
+	const rec = recordField(rawOutput);
+	return typeof rec.exit_code === "number" && Number.isFinite(rec.exit_code) ? rec.exit_code : undefined;
 }
 
 /** Extract the text of a content block ({type:"text", text}). */

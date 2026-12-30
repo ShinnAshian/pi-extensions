@@ -4,7 +4,7 @@
 
 import { describe, test } from "vitest";
 import assert from "node:assert/strict";
-import { frameCarriesUsage, KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, toolName } from "../src/acp/events.js";
+import { frameCarriesUsage, KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, toolName } from "../src/acp/events.ts";
 
 
 describe("acp/events frameCarriesUsage", () => {
@@ -244,6 +244,78 @@ describe("acp/events mapUpdate", () => {
 		});
 	});
 
+	test("failed tool with rawOutput object reads its output instead of saying tool failed", () => {
+		const mapped = mapUpdate({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "t1",
+			status: "failed",
+			rawOutput: { output: "Command exited with code 1.\n\nCommand output:\nboom\n", exit_code: 1 },
+		});
+		assert.deepEqual(mapped, {
+			kind: "tool_error",
+			toolCallId: "t1",
+			message: "Command exited with code 1.\n\nCommand output:\nboom\n",
+			exitCode: 1,
+		});
+	});
+
+	test("failed tool with empty rawOutput output still reports the exit code", () => {
+		const mapped = mapUpdate({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "t1",
+			status: "failed",
+			rawOutput: { output: "", exit_code: 1 },
+		});
+		assert.deepEqual(mapped, {
+			kind: "tool_error",
+			toolCallId: "t1",
+			message: "Command exited with code 1.",
+			exitCode: 1,
+		});
+	});
+
+	test("failed tool keeps rawOutput exit_code when content[] has no banner", () => {
+		const mapped = mapUpdate({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "t1",
+			status: "failed",
+			content: [{ type: "content", content: { type: "text", text: "boom" } }],
+			rawOutput: { output: "Command exited with code 1.\n\nCommand output:\nboom\n", exit_code: 1 },
+		});
+		assert.deepEqual(mapped, {
+			kind: "tool_error",
+			toolCallId: "t1",
+			message: "boom",
+			exitCode: 1,
+		});
+	});
+
+	test("failed tool prefers content[] text over rawOutput", () => {
+		const mapped = mapUpdate({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "t1",
+			status: "failed",
+			content: [{ type: "content", content: { type: "text", text: "THE FAILURE" } }],
+			rawOutput: "display title",
+		});
+		assert.deepEqual(mapped, { kind: "tool_error", toolCallId: "t1", message: "THE FAILURE" });
+	});
+
+	test("completed tool with object rawOutput falls back to its output", () => {
+		const mapped = mapUpdate({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "t1",
+			status: "completed",
+			rawOutput: { output: "Command exited with code 0.\n\nCommand output:\nok\n", exit_code: 0 },
+		});
+		assert.deepEqual(mapped, {
+			kind: "tool_done",
+			toolCallId: "t1",
+			output: "Command exited with code 0.\n\nCommand output:\nok\n",
+			exitCode: 0,
+		});
+	});
+
 	test("tool_call_update in_progress maps to null (nothing to render)", () => {
 		assert.equal(
 			mapUpdate({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "in_progress" }),
@@ -265,7 +337,7 @@ describe("acp/events mapUpdate", () => {
 
 describe("acp/events lean call_mcp_tool frames", () => {
 	// Live-captured on agy 1.5.22 (2026-12-02) with an excludeDefaultComponents
-	// agent: the model's only tool is the generic call_mcp_tool wrapper, the
+	// agent: the pi-bridge tool is the generic call_mcp_tool wrapper, the
 	// real tool hides in rawInput {ServerName, ToolName, Arguments}, and no
 	// _meta.mcp or mcp_<server>_<tool> name exists.
 	test("tool_call: unwrap ServerName/ToolName/Arguments", () => {
@@ -307,6 +379,23 @@ describe("acp/events lean call_mcp_tool frames", () => {
 			rawOutput: "boom",
 		});
 		assert.deepEqual(mapped, { kind: "tool_error", toolCallId: "call-lean-2", message: "boom", mcpServer: "pi-bridge" });
+	});
+
+	test("native read_file (lean, issue #89) is not unwrapped as an MCP call", () => {
+		const mapped = mapUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "call-read-1",
+			name: "read_file",
+			title: "Read file",
+			kind: "read",
+			status: "in_progress",
+			rawInput: { Path: "/w/media_0.png" },
+		});
+		assert.ok(mapped && mapped.kind === "tool_start");
+		if (mapped.kind !== "tool_start") return;
+		assert.equal(mapped.name, "read_file");
+		assert.equal(mapped.mcpServer, undefined);
+		assert.deepEqual(mapped.args, { Path: "/w/media_0.png" });
 	});
 
 	test("foreign server keeps its own identity", () => {

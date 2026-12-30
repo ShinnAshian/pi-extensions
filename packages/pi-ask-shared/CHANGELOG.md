@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.10] - 2026-12-26
+
+### Added
+
+- `buildAgyArgs` accepts an opt-in `outputFormat: "stream-json"`, and `createAgyStreamReader()` parses agy's NDJSON stream incrementally (conversation id from the `init` event's top-level `conversation_id`, live `agent_response` deltas, final `result` response/status/error) so Ask consumers never guess a conversation id from the conversations directory (issue #85, thanks @alesierraalta). The legacy snapshot/diff helpers stay exported for compatibility. [src/agy-stream.ts](src/agy-stream.ts), [src/peers/antigravity.ts](src/peers/antigravity.ts), [tests/agy-stream.test.ts](tests/agy-stream.test.ts).
+
+## [0.1.9] - 2026-12-25
+
+### Changed
+
+- Internal relative imports use explicit `.ts` specifiers instead of `.js` (issue #82), avoiding jiti's statSync probe storm when the raw TypeScript package is loaded by pi.
+
+## [0.1.8] - 2026-12-22
+
+### Fixed
+
+- `runProcess` no longer opens a console window on Windows (issue #74). It sets `windowsHide: true` and keeps `detached` off win32, where `detached` starts a new console window that `windowsHide` cannot suppress.
+
 ## [0.1.7] - 2026-11-24
 
 ### Changed

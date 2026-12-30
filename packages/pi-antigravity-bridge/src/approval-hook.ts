@@ -29,7 +29,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { bridgeMcpConfigDir } from "./mcp-server.js";
+import { routingMatcher } from "./codemode-policy.ts";
+import { bridgeMcpConfigDir } from "./mcp-server.ts";
 
 export const HOOK_GROUP = "pi-bridge-gate";
 
@@ -43,6 +44,90 @@ export const GATE_GROUP_PREFIX = "pi-bridge-gate";
 /** This session's group key. */
 export function gateGroupKey(pid: number = process.pid): string {
 	return `${GATE_GROUP_PREFIX}-${pid}`;
+}
+
+/** Routing-policy group key (issue #86). Sorts BEFORE the gate group key
+ *  (agy evaluates groups in alphabetical key order), so a policy deny hard-
+ *  blocks the call before the gate hook can park an approval dialog. */
+export function routingGroupKey(pid: number = process.pid): string {
+	return `pi-bridge-codemode-${pid}`;
+}
+
+/** Script path of the generated codemode routing policy hook. `tag`
+ *  separates concurrent spawns' scripts (e.g. a hash of the staged home), so
+ *  a second session's spawn never overwrites the script the first is using. */
+export function routingHookScriptPath(dir: string = bridgeMcpConfigDir(), tag?: string): string {
+	return path.join(dir, `codemode-policy-${process.pid}${tag ? `-${tag}` : ""}.mjs`);
+}
+
+/** Removes every routing hook script this process wrote (teardown). */
+export function removeRoutingHookScripts(dir: string = bridgeMcpConfigDir()): void {
+	try {
+		for (const name of fs.readdirSync(dir)) {
+			if (name.startsWith(`codemode-policy-${process.pid}`) && name.endsWith(".mjs")) {
+				fs.rmSync(path.join(dir, name), { force: true });
+			}
+		}
+	} catch {
+		/* dir absent or unreadable: nothing to remove */
+	}
+}
+
+/** PreToolUse group for the codemode routing policy: anchored matcher over
+ *  the covered native tools, short timeout, static deny decisions (no HTTP). */
+export function buildRoutingGroup(scriptPath: string, matcher: string): Record<string, unknown> {
+	return {
+		enabled: true,
+		PreToolUse: [
+			{
+				matcher,
+				hooks: [
+					{
+						type: "command",
+						command: `node ${JSON.stringify(scriptPath)}`,
+						timeout: 10,
+					},
+				],
+			},
+		],
+	};
+}
+
+/** Merge one hook group into a staged home's config/hooks.json, preserving
+ *  every other group already there (user hooks, gate group). Unlike the gate
+ *  merge this never throws on an unreadable target: a routing preference
+ *  must not fail a turn. */
+export function mergeHookGroupIntoAcpHome(
+	stagedHome: string,
+	key: string,
+	group: Record<string, unknown>,
+): StageResult {
+	const target = path.join(stagedHome, "config", "hooks.json");
+	let merged: Record<string, unknown> = {};
+	try {
+		const existing = JSON.parse(fs.readFileSync(target, "utf8")) as unknown;
+		if (existing && typeof existing === "object" && !Array.isArray(existing)) {
+			merged = existing as Record<string, unknown>;
+		}
+	} catch {
+		/* absent or unparsable: the merge result carries only this group */
+	}
+	merged[key] = group;
+	const next = JSON.stringify(merged, null, 2) + "\n";
+	fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+	const tmp = `${target}.${process.pid}.tmp`;
+	try {
+		fs.writeFileSync(tmp, next, { mode: 0o600 });
+		fs.renameSync(tmp, target);
+	} catch (err) {
+		try {
+			fs.unlinkSync(tmp);
+		} catch {
+			/* nothing */
+		}
+		throw err;
+	}
+	return { wrote: true };
 }
 
 /** True if the process is running (EPERM counts: alive but not ours). */
@@ -71,6 +156,24 @@ function gateGroupPid(group: unknown): number | null {
 export const GATED_AGY_TOOLS =
 	"create_file|write_to_file|write_file|replace_file_content|multi_replace_file_content|edit_file|run_command";
 
+/** Catch-all PreToolUse matcher for approvals.gateTools "all" (issue #79,
+ *  live-probed on agy 1.6.3). Bridge MCP calls are filtered server-side, not
+ *  in the matcher: the regex engine has no lookahead guarantee. */
+export const GATE_ALL_MATCHER = ".*";
+
+/** True when an approval payload is a call to the bridge's OWN MCP server
+ *  (pi tools proxied into agy). Those already run in pi's loop, so gating
+ *  them would park the bridge into itself. Other MCP servers' tools
+ *  (mcp_<other>_<tool>, or call_mcp_tool with another ServerName) are NOT
+ *  excluded: they run agy-side and stay gated. */
+export function isBridgeOwnMcpCall(name: string, args: Record<string, unknown>): boolean {
+	if (/^mcp_pi-bridge(?:-\d+)?_/.test(name)) return true;
+	if (name !== "call_mcp_tool") return false;
+	const raw = args ?? {};
+	const server = raw.ServerName ?? raw.server_name ?? raw.server;
+	return typeof server === "string" && /^pi-bridge(?:-\d+)?$/.test(server);
+}
+
 /** The same list as a set, for the bridge's POST /approval validation: a
  *  payload for anything else is answered with a direct deny (defense in
  *  depth - the hooks matcher should never let one through). */
@@ -85,6 +188,8 @@ export interface StageOptions {
 	scriptPath: string;
 	/** Full park budget in ms; the staged hook timeout exceeds it. */
 	parkBudgetMs: number;
+	/** Tool coverage: "all" stages the catch-all matcher (issue #79). */
+	gateTools?: "changes" | "all";
 }
 
 /** Source of the staged poll script. Written to disk by the caller (data
@@ -164,7 +269,7 @@ export function buildGateGroup(opts: StageOptions): Record<string, unknown> {
 		enabled: true,
 		PreToolUse: [
 			{
-				matcher: GATED_AGY_TOOLS,
+				matcher: opts.gateTools === "all" ? GATE_ALL_MATCHER : GATED_AGY_TOOLS,
 				hooks: [
 					{
 						type: "command",

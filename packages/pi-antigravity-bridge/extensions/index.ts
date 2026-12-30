@@ -16,27 +16,31 @@
 // authentication instructions, patch-cleanup, and session clear. Config persists to
 // <agentDir>/antigravity-bridge/config.json so toggles survive restarts.
 
+import { createHash } from "node:crypto";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
+import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionUIContext,
 	createBashToolDefinition,
 	createEditToolDefinition,
+	createReadToolDefinition,
 	createWriteToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { DIALOG_OPTIONS, DialogMenu, dialogBlocked, type DialogRow } from "@estebanforge/pi-tui-dialogs";
+import { warnToastText } from "../src/warn-toast.ts";
 import {
 	entriesFromRaw,
 	FALLBACK_MODELS,
 	loadModelCatalogRaw,
 	toPiModel,
 	type AgyModelEntry,
-} from "../src/models.js";
-import type { SessionStore } from "../src/sessions.js";
+} from "../src/models.ts";
+import { canForkSession, planForkRecord, type SessionStore } from "../src/sessions.ts";
 import {
 	APPROVAL_PARK_MS,
 	POLL_TOOL_NAME,
@@ -46,60 +50,79 @@ import {
 	defaultEscalateAfterMs,
 	formatEscalatedAck,
 	answerPoll,
+	boundaryFingerprint,
 	rotateSessionOnCompaction,
 	sessionKey,
 	type NativeDisplayEvent,
-} from "../src/provider.js";
-import { handoffToast } from "../src/handoff-toast.js";
-import { hasAntigravityAuthMetadata } from "../src/auth-state.js";
-import { collectNativeFileOps } from "../src/native-fileops.js";
-import { preemptParkedTurnForCompaction } from "../src/compaction-preempt.js";
-import { PollRunFolder, type PollRunData } from "../src/poll-fold.js";
+} from "../src/provider.ts";
+import { SessionReplayImporter } from "../src/session-import.ts";
+import { answerElicitationForm, type ElicitationUi } from "../src/elicitation-ui.ts";
+import { handoffToast } from "../src/handoff-toast.ts";
+import { hasAntigravityAuthMetadata } from "../src/auth-state.ts";
+import { collectNativeFileOps } from "../src/native-fileops.ts";
 import {
+	FAIL_REASON_AGENT_END,
+	isRoutinePreemptError,
+	preemptParkedTurnForCompaction,
+	preemptParkedTurnOnAgentEnd,
+} from "../src/compaction-preempt.ts";
+import { PollRunFolder, type PollRunData } from "../src/poll-fold.ts";
+import { formatToolDuration, parseShellOutput, SHELL_PREVIEW_LINES, tailShellOutput } from "../src/shell-display.ts";
+import {
+	DEDICATED_GATE_TOOLS,
+	DEDICATED_ONLY_GATE_KINDS,
+	GATE_TOOL_KINDS,
+	createDedicatedGateTool,
 	createShadowTool,
+	findToolCollisions,
 	stripMarkerFields,
 	bashSettingsOptions,
 	type AnyToolDefinition,
+	type GateAllKind,
 	type GatePolicy,
-} from "../src/approval-gate.js";
-import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval-detect.js";
-import { hookScriptSource, removeGateHooks, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.js";
-import { StreamDriver } from "../src/driver.js";
-import { AcpDriver } from "../src/acp/driver.js";
-import { removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes, writeOwnBridgeEntry } from "../src/acp/home.js";
-import { cleanupManagedAcpInstall } from "../src/acp/setup.js";
-import { agyAuthenticationMessage } from "../src/agy-install.js";
-import { createAgySetupOffer } from "../src/agy-setup.js";
-import { ensureQueuedMessagesDefaults } from "../src/queued-messages.js";
-import type { TurnDriver, TurnOutcome } from "../src/driver-types.js";
-import { configPath, configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyConfig, type AgyMode, type BridgeTools, type Engine, type HandoffMode, type ThinkingTier } from "../src/config.js";
-import { agyMissingMessage, ENGINE_SETTINGS_ROW_ID, engineSettingsRow, isAgyInstalled, savedEngineMessage, shouldOfferEnginePicker, showEnginePicker } from "../src/engine-picker.js";
-import { agyVersionVerdict, agyUpdateMessage, checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_ACP_VERSION, MIN_AGY_VERSION, MIN_GEMINI_DIR_VERSION, probeGeminiDirFlag, resolveStreamHomeMode } from "../src/agy-version.js";
-import { isValidAgyAgentName, listAgyAgents } from "../src/agents.js";
-import { formatSubagentRoster, SubagentRoster } from "../src/subagent-roster.js";
+	type GateToolKind,
+} from "../src/approval-gate.ts";
+import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval-detect.ts";
+import { buildRoutingGroup, hookScriptSource, mergeHookGroupIntoAcpHome, removeGateHooks, routingGroupKey, routingHookScriptPath, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.ts";
+import { activeCodemodePolicy, routingHookScriptSource, routingMatcher, type CodemodePolicyState } from "../src/codemode-policy.ts";
+import { StreamDriver } from "../src/driver.ts";
+import { AcpDriver } from "../src/acp/driver.ts";
+import { removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes, writeOwnBridgeEntry } from "../src/acp/home.ts";
+import { cleanupManagedAcpInstall } from "../src/acp/setup.ts";
+import { agyAuthenticationMessage } from "../src/agy-install.ts";
+import { createAgySetupOffer } from "../src/agy-setup.ts";
+import { ensureQueuedMessagesDefaults } from "../src/queued-messages.ts";
+import type { TurnDriver, TurnOutcome } from "../src/driver-types.ts";
+import { configPath, configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyConfig, type AgyMode, type BridgeTools, type Engine, type GateConfig, type GateTools, type HandoffMode, type ThinkingTier } from "../src/config.ts";
+import { agyMissingMessage, ENGINE_SETTINGS_ROW_ID, engineSettingsRow, isAgyInstalled, savedEngineMessage, shouldOfferEnginePicker, showEnginePicker } from "../src/engine-picker.ts";
+import { agyVersionVerdict, agyUpdateMessage, checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_ACP_VERSION, MIN_AGY_VERSION, MIN_GEMINI_DIR_VERSION, probeGeminiDirFlag, resolveStreamHomeMode } from "../src/agy-version.ts";
+import { isValidAgyAgentName, listAgyAgents } from "../src/agents.ts";
+import { formatSubagentRoster, SubagentRoster } from "../src/subagent-roster.ts";
 import { spawn } from "node:child_process";
 import {
+	clearUsageCache,
 	fetchAgyQuota,
 	quotaRemainingForModel,
 	formatAgyQuotaReport,
 	formatQuotaInlineSummary,
 	showQuotaModal,
+	usageCachePath,
 	type AgyQuotaReport,
 	type QuotaModalAction,
-} from "../src/usage.js";
-import { fetchAgyAccount, formatAgyAccountLine } from "../src/account.js";
-import { artifactOpenCommand, listAgyArtifacts } from "../src/artifacts.js";
-import { showArtifactsBrowser } from "../src/artifacts-ui.js";
-import { listAgyTasks, tailAgyTaskLog } from "../src/tasks.js";
-import { showTasksBrowser } from "../src/tasks-ui.js";
-import { agyConversationDir } from "../src/agy-paths.js";
-import { armBackgroundWatch, rearmPlansFromEntries, type BackgroundWatchEntry, type BackgroundWatchHandle } from "../src/background-watch.js";
-import { redactText } from "../src/redact.js";
-import { leanAgentBody, LEAN_AGENT_NAME } from "../src/lean-agent.js";
-import { createDailyLogger, type DailyLogger } from "../src/daily-log.js";
-import { registerAskAntigravityTool, toolModelsFromRaw } from "../src/ask-tool.js";
-import { registerWebTools } from "../src/web-tools.js";
-import { registerImageTool, runImageAgent } from "../src/image-tool.js";
+} from "../src/usage.ts";
+import { fetchAgyAccount, formatAgyAccountLine, probeLoginStatus } from "../src/account.ts";
+import { artifactOpenCommand, listAgyArtifacts } from "../src/artifacts.ts";
+import { showArtifactsBrowser } from "../src/artifacts-ui.ts";
+import { listAgyTasks, tailAgyTaskLog } from "../src/tasks.ts";
+import { showTasksBrowser } from "../src/tasks-ui.ts";
+import { agyConversationDir } from "../src/agy-paths.ts";
+import { armBackgroundWatch, rearmPlansFromEntries, type BackgroundWatchEntry, type BackgroundWatchHandle } from "../src/background-watch.ts";
+import { redactText } from "../src/redact.ts";
+import { leanAgentBody, LEAN_AGENT_NAME } from "../src/lean-agent.ts";
+import { createDailyLogger, type DailyLogger } from "../src/daily-log.ts";
+import { registerAskAntigravityTool, toolModelsFromRaw } from "../src/ask-tool.ts";
+import { registerWebTools } from "../src/web-tools.ts";
+import { registerImageTool, runImageAgent } from "../src/image-tool.ts";
 import {
 	clearActiveCredential,
 	detectActiveAccountEmail,
@@ -109,21 +132,21 @@ import {
 	rotateAccountOnQuota,
 	saveCurrentAccount,
 	switchAccount,
-} from "../src/accounts.js";
-import type { QuotaNotice } from "../src/quota-notice.js";
-import { bridgeMcpConfigDir, sweepStaleBridgeDirs, TOKEN_HEADER } from "../src/mcp-server.js";
+} from "../src/accounts.ts";
+import type { QuotaNotice } from "../src/quota-notice.ts";
+import { bridgeMcpConfigDir, sweepStaleBridgeDirs, TOKEN_HEADER } from "../src/mcp-server.ts";
 import {
 	registerBridgeServer,
 	healBridgeSuppression,
 	sweepStaleBridgeServers,
-} from "../src/mcp-registration.js";
+} from "../src/mcp-registration.ts";
 import {
 	approvalHookScriptPath,
 	bridgeRealm,
 	liveSessionId,
 	type BridgeEndpoint,
 	type RealmSession,
-} from "../src/runtime.js";
+} from "../src/runtime.ts";
 import {
 	ACTIVATE_SKILL_TOOL_NAME,
 	activateSkillSchema,
@@ -132,26 +155,26 @@ import {
 	readSkillBody,
 	scanSkills,
 	type SkillLite,
-} from "../src/skills.js";
-import { mapAgyToolToNative } from "../src/native-tools.js";
+} from "../src/skills.ts";
+import { mapAgyToolToNative } from "../src/native-tools.ts";
 import {
 	CALL_TOOL_NAME,
 	TOOL_INFO_TOOL_NAME,
+	type McpToolDef,
+	READ_ONLY_ANNOTATIONS,
 	bridgeCallToolDef,
 	bridgeToolInfoDef,
 	bridgeCatalogSplit,
 	bridgedPiTools,
 	formatBridgeToolInfo,
 	parseBridgeCallRequest,
-	partitionBridgeTools,
 	codemodeCatalog,
 	codemodeNestedTools,
-	serializeToolSchema,
-} from "../src/bridge-catalog.js";
-import { DIRECT_TOOLS_FILE, readDirectTools, resolveDirectToolExtras } from "../src/direct-tools.js";
+} from "../src/bridge-catalog.ts";
+import { DIRECT_TOOLS_FILE, readDirectTools, resolveDirectToolExtras } from "../src/direct-tools.ts";
 import { Type } from "typebox";
-import { patchStatus, restorePatch } from "../src/patch-cleanup.js";
-import { withDialogLock } from "../src/dialog-lock.js";
+import { patchStatus, restorePatch } from "../src/patch-cleanup.ts";
+import { withDialogLock } from "../src/dialog-lock.ts";
 
 function resolveAgyBinary(): string {
 	if (process.env.AGY_BIN) return process.env.AGY_BIN;
@@ -232,31 +255,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// Warn tier = user-facing: the default file log keeps ONLY errors (zero
 	// routine disk traffic), so a warn that never reaches the UI is lost.
 	// Every warn toasts here instead; AGY_DEBUG=1 restores the full file
-	// trail. Silent exceptions: deliberate aborts (pi already shows
-	// "Operation aborted") and connection exits (the turn's own error block
-	// carries real crashes). call-tool-fail needs no exclusion here: its tier
-	// is debug or error, never warn. No UI (headless): warn text falls back
-	// to stderr.
+	// trail. Event classification and the silent set live in warnToastText.
+	// No UI (headless): warn text falls back to stderr.
 	const rawFileLog = fileLog.log.bind(fileLog);
 	fileLog.log = (event, data, level) => {
 		rawFileLog(event, data, level);
 		if (level !== "warn") return;
-		if (event.startsWith("abort:") || event === "connection-exited") return;
-		const d = (data ?? {}) as Record<string, unknown>;
-		let text: string;
-		if (event === "round-trip-fail") {
-			text = `Bridge tool call failed: ${String(d.name ?? "tool")} (${String(d.reason ?? "unknown")})`;
-		} else if (event.startsWith("stall:")) {
-			text = "Antigravity stalled with no output; the turn was stopped";
-		} else if (event.startsWith("timeout:")) {
-			text = "Antigravity turn timed out";
-		} else if (event.startsWith("exit:") && event !== "exit:0") {
-			text = "Antigravity process exited unexpectedly";
-		} else if (event === "turn-error") {
-			text = `Antigravity turn issue: ${String(d.reason ?? "unknown")}`;
-		} else {
-			text = `Antigravity warning: ${event}`;
-		}
+		const text = warnToastText(event, data);
+		if (text === null) return;
 		if (activeUi) activeUi.notify(text, "warning");
 		else console.error(`[antigravity-bridge] ${text}`);
 	};
@@ -286,6 +292,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// Set while a required approval gate is not staged; provider turns are
 	// refused until the shadows are registered (fail closed).
 	let gateUnavailable: string | undefined;
+	// Track shadow names registered by this extension instance so /new, /resume,
+	// and /fork re-running session_start do not flag our own tools as collisions.
+	const registeredShadowTools = new Set<string>();
 	let managedAcpCleanupRan = false;
 	let legacyConfigCleanupRan = false;
 	let digestMigrationRan = false;
@@ -294,6 +303,80 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	let legacyFileAcpWarningShown = false;
 	let agySetupOffer: (() => Promise<void>) | null = null;
 	let agyMissingWarned = false;
+	// --- Codemode native-tool routing policy (issue #86, extra rules #88) ---
+	let codemodePolicyWarned = false;
+	let codemodeStagingFailed = false;
+	// The policy state whose routing hook was last merged into a staged ACP home
+	// (undefined: none staged yet, or the last merge failed). The /agy doctor
+	// reads this, never an un-staged guess.
+	let stagedCodemodePolicy: CodemodePolicyState | undefined;
+	// Whether this session was the one that latched the shared realm's policy, so
+	// a second session starting or spawning never clears another session's state.
+	let realmPolicyOwned = false;
+	const buildCodemodePolicy = (stagedHome?: string):
+		| { state: CodemodePolicyState; key: string; group: Record<string, unknown> }
+		| undefined => {
+		const cfg = loadConfig();
+		if (engine !== "acp" || cfg.bridgeTools !== "codemode" || cfg.codemodeNativeTools !== "deny" || leanAgent) {
+			return undefined;
+		}
+		let active: string[];
+		try {
+			active = pi.getActiveTools();
+		} catch {
+			return undefined;
+		}
+		const state = activeCodemodePolicy(active, { rules: cfg.codemodeNativeRules, elicitation: cfg.acp.elicitation });
+		if (!state) return undefined;
+		try {
+			const source = routingHookScriptSource(state);
+			// Per-spawn script name: a second session's spawn never overwrites the
+			// script the first session's agy is still running.
+			const tag = stagedHome === undefined ? undefined : createHash("sha1").update(stagedHome).digest("hex").slice(0, 8);
+			const scriptPath = routingHookScriptPath(undefined, tag);
+			fs.mkdirSync(path.dirname(scriptPath), { recursive: true, mode: 0o700 });
+			fs.writeFileSync(scriptPath, source, { mode: 0o600 });
+			return { state, key: routingGroupKey(), group: buildRoutingGroup(scriptPath, routingMatcher(state)) };
+		} catch (err) {
+			if (!codemodePolicyWarned) {
+				codemodePolicyWarned = true;
+				fileLog.log("codemode-policy-staging-failed", { error: String(err) }, "warn");
+			}
+			return undefined;
+		}
+	};
+	const applyCodemodePolicyHooks = (stagedHome: string): void => {
+		const policy = buildCodemodePolicy(stagedHome);
+		if (!policy) {
+			stagedCodemodePolicy = undefined;
+			codemodeStagingFailed = false;
+			if (realmPolicyOwned) {
+				realm.setCodemodeNativePolicy(null);
+				realmPolicyOwned = false;
+			}
+			return;
+		}
+		try {
+			mergeHookGroupIntoAcpHome(stagedHome, policy.key, policy.group);
+			// Latched only after the merge succeeded: a failed merge must never
+			// leave the approval server denying while no routing hook is staged.
+			stagedCodemodePolicy = policy.state;
+			codemodeStagingFailed = false;
+			realm.setCodemodeNativePolicy(policy.state);
+			realmPolicyOwned = true;
+		} catch (err) {
+			stagedCodemodePolicy = undefined;
+			codemodeStagingFailed = true;
+			if (realmPolicyOwned) {
+				realm.setCodemodeNativePolicy(null);
+				realmPolicyOwned = false;
+			}
+			if (!codemodePolicyWarned) {
+				codemodePolicyWarned = true;
+				fileLog.log("codemode-policy-staging-failed", { error: String(err) }, "warn");
+			}
+		}
+	};
 	let agyVersionWarned = false;
 	let agyAuthHintWarned = false;
 	let agyVersionMessage = "";
@@ -456,7 +539,23 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				return idx >= 0 ? (req.options[idx]?.optionId ?? undefined) : undefined;
 			});
 		},
+		elicitationEnabled: () => loadConfig().acp.elicitation,
+		onElicitationRequest: async (req, signal) => {
+			if (!loadConfig().acp.elicitation) return { action: "cancel" };
+			const ui = activeUi;
+			if (!ui) return { action: "cancel" };
+			const lockedUi: ElicitationUi = {
+				select: (title, options, opts) => withDialogLock(() => ui.select(title, options, opts)),
+				input: (title, placeholder, opts) => withDialogLock(() => ui.input(title, placeholder, opts)),
+				notify: (message, type) => ui.notify(message, type),
+			};
+			return await answerElicitationForm(req, lockedUi, signal);
+		},
 		log: acpLog,
+		// Issue #86: routing policy group merged into the staged home at spawn.
+		extraStagedHooks: applyCodemodePolicyHooks,
+		// Issue #87: per-connection MCP handshake evidence (tools/list count).
+		mcpListCount: () => mcpHandle?.toolsListed() ?? 0,
 		mcpServers: () => {
 			const handle = mcpHandle;
 			if (!handle) return [];
@@ -489,9 +588,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				d,
 				level ?? (s === "round-trip-fail" ? "warn" : "debug"),
 			),
-		// Delegation tools hold the sync window 120s (issue #6); config adds
-		// extra long-running names, re-read per call so edits apply live.
-		{ escalateAfterMs: (name) => defaultEscalateAfterMs(name, loadConfig().escalateLongTools) },
+		// Delegation tools hold the sync window for `escalateLongToolsMs`
+		// (default 120s, issue #6); config adds extra long-running names,
+		// re-read per call so edits apply live.
+		{
+			escalateAfterMs: (name) => {
+				const cfg = loadConfig();
+				return defaultEscalateAfterMs(name, cfg.escalateLongTools, cfg.escalateLongToolsMs);
+			},
+			escalatedTimeoutMs: () => loadConfig().escalatedTimeoutMs,
+		},
 	);
 	const replay = new WrapperReplay();
 	// Subagent roster: folded from every driver activity (both engines) via
@@ -501,8 +607,51 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// titles and optional diffs. Unlike a synthetic Pi toolCall this does not
 	// re-execute edits, park the turn, or add tool results to model context.
 	if (engine === "acp") {
-		pi.registerEntryRenderer<NativeDisplayEvent>("agy-native-event", (entry, { expanded }, theme) => {
+		pi.registerEntryRenderer<NativeDisplayEvent>("agy-native-event", (entry, { expanded, keyHint }, theme) => {
 			const event = entry.data;
+			if (event?.command && !event.path && !event.diff) {
+				const parsed = event.shellBody
+					? { exitCode: event.exitCode, body: (event.output ?? "").replace(/\s+$/, "") }
+					: parseShellOutput(event.output);
+				const exitCode = event.exitCode ?? parsed.exitCode;
+				const bodyLines = parsed.body ? parsed.body.split(/\r?\n/) : [];
+				const cmdLines = event.command.split(/\r?\n/);
+				const failed = event.status === "failed" || (exitCode !== undefined && exitCode !== 0);
+				const prompt = (() => {
+					try {
+						const active = pi.getActiveTools();
+						if (active.includes("powershell")) return "PS>";
+						if (active.includes("bash")) return "$";
+					} catch {
+						/* fall through to platform */
+					}
+					return process.platform === "win32" ? "PS>" : "$";
+				})();
+				const header = expanded
+					? cmdLines.map((line, i) => (i === 0 ? `${prompt} ` : "    ") + line).join("\n")
+					: `${prompt} ${cmdLines[0]}${cmdLines.length > 1 ? " …" : ""}`;
+				const exitNote = exitCode !== undefined && exitCode !== 0 ? ` (exit ${exitCode})` : "";
+				const earlierLines = (count: number): string => `${count} earlier line${count === 1 ? "" : "s"}`;
+				const lines = [theme.fg("toolTitle", theme.bold(header)) + (exitNote ? theme.fg("error", exitNote) : "")];
+				if (expanded && bodyLines.length > 0) {
+					const omitted = event.outputOmittedLines ?? 0;
+					if (omitted > 0) lines.push("", theme.fg("muted", `... (${earlierLines(omitted)} not saved)`));
+					else if (event.outputTruncated) lines.push("", theme.fg("muted", "... (earlier output truncated)"));
+					lines.push("", ...bodyLines.map((line) => theme.fg("toolOutput", line)));
+				} else if (bodyLines.length > 0) {
+					const hidden = (event.outputOmittedLines ?? 0) + Math.max(0, bodyLines.length - SHELL_PREVIEW_LINES);
+					lines.push("");
+					if (hidden > 0) {
+						lines.push(theme.fg("muted", `... (${earlierLines(hidden)},`) + ` ${keyHint("app.tools.expand", "to expand")}` + theme.fg("muted", ")"));
+					} else if (event.outputTruncated) {
+						lines.push(theme.fg("muted", "... (earlier output truncated,") + ` ${keyHint("app.tools.expand", "to expand")}` + theme.fg("muted", ")"));
+					}
+					lines.push(...bodyLines.slice(-SHELL_PREVIEW_LINES).map((line) => theme.fg("toolOutput", line)));
+				}
+				if (event.durationMs !== undefined) lines.push("", theme.fg("muted", `Took ${formatToolDuration(event.durationMs)}`));
+				const bgName = failed ? "toolErrorBg" : "toolSuccessBg";
+				return new Text(lines.join("\n"), 1, 1, (s: string) => theme.bg(bgName, s));
+			}
 			// Collapsed detail: most-specific signal wins (path, command, agy's own
 			// display text). The name is NOT a fallback here - it rendered "ls ls"
 			// duplication whenever the event carried neither path nor command.
@@ -574,13 +723,30 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		if (pendingNativeTools === 0) activeUi?.setStatus("agy-native", undefined);
 		// Bound persisted session size; the ACP result and diff may be megabytes.
 		// path stays whole: the compaction fileOps (#32) fold it verbatim.
-		pi.appendEntry<NativeDisplayEvent>("agy-native-event", {
-			...event,
-			output: event.output?.slice(0, 4000),
-			diff: event.diff?.slice(0, 12000),
-			command: event.command?.slice(0, 500),
-			query: event.query?.slice(0, 500),
-		});
+		const shellEvent = Boolean(event.command && !event.path && !event.diff);
+		const persisted: NativeDisplayEvent = shellEvent
+			? (() => {
+					const parsed = parseShellOutput(event.output);
+					const tail = tailShellOutput(parsed.body);
+					return {
+						...event,
+						shellBody: true,
+						output: tail.text,
+						exitCode: event.exitCode ?? parsed.exitCode,
+						outputOmittedLines: tail.omittedLines > 0 ? tail.omittedLines : undefined,
+						outputTruncated: tail.truncated || undefined,
+						command: event.command?.slice(0, 2000),
+						query: event.query?.slice(0, 500),
+					};
+				})()
+			: {
+					...event,
+					output: event.output?.slice(0, 4000),
+					diff: event.diff?.slice(0, 12000),
+					command: event.command?.slice(0, 500),
+					query: event.query?.slice(0, 500),
+				};
+		pi.appendEntry<NativeDisplayEvent>("agy-native-event", persisted);
 	};
 	// Native re-exec only emits for builtins actually active in the session;
 	// anything else (or an unknown name) falls back to the wrapper card.
@@ -601,8 +767,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// Error text can embed the child's stderr tail; cap it in line with
 			// the ACP driver's 200-char stderr slices.
 			{ status: outcome.status, error: outcome.error?.slice(0, 500), aborted: outcome.aborted },
-			outcome.status === "OK" ? "info" : "warn",
+			outcome.status === "OK" || isRoutinePreemptError(outcome.error) ? "info" : "warn",
 		);
+		pendingNativeTools = 0;
+		activeUi?.setStatus("agy-native", undefined);
 		roundTrips.failAll(FAIL_REASON_TURN_END);
 		// Closes a poll run that no display event flushed.
 		closePollRun();
@@ -616,15 +784,31 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	};
 	streamDriver.onTurnEnd = onTurnEnd;
 	acpDriver.onTurnEnd = onTurnEnd;
-	// Pi's normal footer receives the incremental usage above. Mark the
-	// numbers as estimates in the status area too; ACP currently drops the
-	// SDK's exact usage metadata before it reaches the client.
+	// If Pi's agent loop exits while agy is still parked on a Pi tool (e.g.
+	// `terminate: true` ended the turn without a follow-up streamSimple()),
+	// drop the pending park without tombstones and close the agy turn so it
+	// does not escalate into zombie bridge_poll_result loops.
+	pi.on("agent_end", () => {
+		void preemptParkedTurnOnAgentEnd(activeDriver(), roundTrips, {
+			log: (msg, data, level) => fileLog.log(msg, data, level ?? "info"),
+		});
+	});
+	// Pi's normal footer receives the incremental usage above. Mirror it in
+	// the status area: exact PromptResponse.usage (with cacheRead) arrives
+	// only at message_end, mid-turn updates carry synthetic estimates.
 	if (engine === "acp") {
+		type AcpUsageCounts = Pick<Usage, "input" | "output" | "cacheRead">;
+		type UsagePhase = "update" | "end";
 		let lastUsageStatus = "";
-		// Per-session usage accumulator. Replace-per-message, never sum-per-event:
+		// Per-run usage accumulator (agent_end clears). Replace-per-message, never sum-per-event:
 		// message_update refires with growing totals while an assistant message
-		// streams, so adding on every event would double-count.
-		const usageByMessage = new Map<number, { input: number; output: number; cacheRead: number }>();
+		// streams, so adding on every event would double-count. Exact
+		// PromptResponse.usage (with cachedReadTokens -> cacheRead) only arrives
+		// at message_end, where a completed prompt supersedes any synthetic/empty
+		// mid-turn toolUse entries from the same prompt without touching earlier
+		// completed prompts in the same agent run.
+		const usageByMessage = new Map<number, AcpUsageCounts>();
+		const pendingMidTurnTimestamps = new Set<number>();
 		let usageTurnStart = { calls: 0, input: 0, output: 0, cacheRead: 0 };
 		const usageSums = () => {
 			let input = 0;
@@ -637,23 +821,52 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			}
 			return { input, output, cacheRead, calls: usageByMessage.size };
 		};
-		pi.on("agent_start", () => {
-			usageTurnStart = usageSums();
-		});
-		pi.on("message_update", (event, ctx) => {
-			if (!ctx.hasUI || event.message.role !== "assistant" || event.message.provider !== "antigravity" || loadConfig().acp.usageEstimate === "off") return;
-			const { input, output, cacheRead } = event.message.usage;
+		const recordAssistantUsage = (
+			message: AssistantMessage,
+			ctx: { hasUI: boolean; ui: ExtensionUIContext },
+			phase: UsagePhase,
+		) => {
+			if (!ctx.hasUI || message.provider !== "antigravity" || loadConfig().acp.usageEstimate === "off") return;
+			const { input, output, cacheRead } = message.usage;
+			const ts = message.timestamp;
+			const isCompletedPrompt = phase === "end" && message.stopReason !== "toolUse";
+			if (isCompletedPrompt) {
+				if (cacheRead > 0) {
+					// Exact PromptResponse.usage covers the entire ACP prompt; drop any
+					// earlier synthetic/empty mid-turn toolUse entries from this prompt
+					// so they don't dilute cachePct or double-count calls.
+					for (const prevTs of pendingMidTurnTimestamps) {
+						if (prevTs !== ts && (usageByMessage.get(prevTs)?.cacheRead ?? 0) === 0) {
+							usageByMessage.delete(prevTs);
+						}
+					}
+				}
+				// End of this prompt: never let a later queued prompt erase this one.
+				pendingMidTurnTimestamps.clear();
+			} else {
+				pendingMidTurnTimestamps.add(ts);
+			}
 			// AssistantMessage carries no id; the request-start timestamp is the
 			// per-inference key and is stable across streaming updates.
-			usageByMessage.set(event.message.timestamp, { input, output, cacheRead });
+			usageByMessage.set(ts, { input, output, cacheRead });
 			const sums = usageSums();
 			const cacheBase = sums.input + sums.cacheRead;
-			const cachePct = cacheBase > 0 ? Math.round((sums.cacheRead / cacheBase) * 100) : 0;
-			const status = ctx.ui.theme.fg("dim", `ACP ≈ ${input} in / ${output} out · cache ${cachePct}% · ${sums.calls} calls`);
+			const cacheLabel = sums.cacheRead > 0 && cacheBase > 0 ? `${Math.round((sums.cacheRead / cacheBase) * 100)}%` : "—";
+			const status = ctx.ui.theme.fg("dim", `ACP ≈ ${input} in / ${output} out · cache ${cacheLabel} · ${sums.calls} calls`);
 			if (status !== lastUsageStatus) {
 				lastUsageStatus = status;
 				ctx.ui.setStatus("agy-usage", status);
 			}
+		};
+		pi.on("agent_start", () => {
+			pendingMidTurnTimestamps.clear();
+			usageTurnStart = { calls: 0, input: 0, output: 0, cacheRead: 0 };
+		});
+		pi.on("message_update", (event, ctx) => {
+			if (event.message.role === "assistant") recordAssistantUsage(event.message, ctx, "update");
+		});
+		pi.on("message_end", (event, ctx) => {
+			if (event.message.role === "assistant") recordAssistantUsage(event.message, ctx, "end");
 		});
 		const clearUsageStatus = (_event: unknown, ctx: { hasUI: boolean; ui: ExtensionUIContext }) => {
 			const sums = usageSums();
@@ -673,6 +886,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		pi.on("agent_end", (event, ctx) => {
 			clearUsageStatus(event, ctx);
 			usageByMessage.clear();
+			pendingMidTurnTimestamps.clear();
 			pendingNativeTools = 0;
 			closePollRun();
 			if (ctx.hasUI) ctx.ui.setStatus("agy-native", undefined);
@@ -741,6 +955,32 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// a settled twin re-arm; the settled record prevents any double wake.
 	pi.on("session_start", (event, ctx) => {
 		try {
+			const sm = ctx.sessionManager as {
+				getSessionId?: () => string;
+				getSessionFile?: () => string | undefined;
+				getBranch?: () => unknown[];
+			};
+			if (event.reason !== "fork") {
+				const sessionFile = sm.getSessionFile?.();
+				if (sessionFile) realm.clearForkFor(sessionFile);
+			} else if (event.previousSessionFile) {
+				const entryCount = sm.getBranch ? sm.getBranch().length : ctx.sessionManager.getEntries().length;
+				const { record, miss } = realm.consumeFork(event.previousSessionFile, entryCount);
+				if (record) {
+					const sid = sm.getSessionId?.();
+					const key = sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, engine, leanAgent);
+					store.set(key, record);
+					fileLog.log("session-fork-bound", { key, conversationId: record.conversationId, entryCount }, "info");
+				} else if (miss) {
+					fileLog.log("session-fork-miss", { reason: miss, entryCount }, "warn");
+				}
+			}
+		} catch (err) {
+			fileLog.log("session-fork-bind-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
+		}
+	});
+	pi.on("session_start", (event, ctx) => {
+		try {
 			const records: Array<{ customType: string; data: unknown }> = [];
 			for (const e of ctx.sessionManager.getEntries()) {
 				if ("customType" in e && e.customType === "agy-background-watch") {
@@ -790,6 +1030,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		return sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, engine, leanAgent);
 	};
 	pi.on("session_before_compact", async (event) => {
+		// pi passes a synthetic routing id into the summary call; without the
+		// claim the realm router would refuse it whenever several sessions are
+		// live (issue #60). Same pin for /tree branch summaries below.
+		realmSession?.claim(event.signal);
 		try {
 			// Native ACP activity lives only in display entries the summarizer
 			// never sees; fileOps is what carries it into the summary (#32).
@@ -799,8 +1043,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			fileLog.log("native-fileops-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
 		try {
-			// A parked turn can only be unparked by the continuation the
-			// summarizer itself blocks, so close it before the summary runs (#33).
+			// A parked turn (escalated included) can only be unparked by the
+			// continuation the summarizer blocks, so close it before the summary runs (#33).
 			const preempted = await preemptParkedTurnForCompaction(activeDriver(), roundTrips, {
 				log: (msg, data, level) => fileLog.log(msg, data, level ?? "info"),
 			});
@@ -816,6 +1060,60 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				{ error: err instanceof Error ? err.message : String(err) },
 				"warn",
 			);
+		}
+	});
+	pi.on("session_before_tree", (event) => {
+		realmSession?.claim(event.signal);
+	});
+	pi.on("session_before_fork", async (event, ctx) => {
+		const sm = ctx.sessionManager as {
+			getSessionId?: () => string;
+			getSessionFile?: () => string | undefined;
+			getLeafId?: () => string | null;
+			getBranch?: () => unknown[];
+		};
+		const sessionFile = sm.getSessionFile?.();
+		try {
+			if (engine !== "acp" || !sessionFile || event.position !== "at") {
+				if (sessionFile) realm.clearForkFor(sessionFile);
+				return;
+			}
+			if (sm.getLeafId?.() !== event.entryId) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			const sid = sm.getSessionId?.();
+			const key = sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, engine, leanAgent);
+			const parent = store.get(key);
+			const guards = {
+				compactionPending: pendingCompactionHandoff.has(key),
+				roundTripBusy: roundTrips.pendingIds.length > 0,
+			};
+			if (!canForkSession(parent, guards)) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			const forkedId = await acpDriver.fork(parent.conversationId);
+			if (!forkedId) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			// Re-check after the await in case parent state mutated during the RPC.
+			const record = planForkRecord(parent, forkedId, guards);
+			if (!record) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			const entryCount = sm.getBranch ? sm.getBranch().length : ctx.sessionManager.getEntries().length;
+			realm.stashFork(sessionFile, entryCount, record);
+			fileLog.log(
+				"session-fork-stashed",
+				{ key, parentConversationId: parent.conversationId, forkedConversationId: forkedId, entryCount },
+				"info",
+			);
+		} catch (err) {
+			if (sessionFile) realm.clearForkFor(sessionFile);
+			fileLog.log("session-fork-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
 	});
 	pi.on("session_compact", (_event, ctx) => {
@@ -895,6 +1193,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	let cachedQuota: { accountKey: string; report: AgyQuotaReport; fetchedAt: number } | undefined;
 	const clearQuotaCache = () => {
 		cachedQuota = undefined;
+		clearUsageCache();
 	};
 
 	const handleQuotaRotation = async (
@@ -907,7 +1206,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// quota left (oversized server-side conversation). Rotating then puts
 		// every account in a bogus multi-day cooldown.
 		if (modelId) {
-			const report = await fetchAgyQuota(resolveAgyBinary()).catch(() => undefined);
+			const report = await fetchAgyQuota(resolveAgyBinary(), usageCachePath(), true).catch(() => undefined);
 			if (report && quotaRemainingForModel(report, modelId) === true) {
 				fileLog.log("quota-notice-false-alarm", { model: modelId, resetsIn: notice.resetsIn ?? null }, "warn");
 				return { rotated: false, falseAlarm: true };
@@ -992,7 +1291,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		engine,
 		leanAgent,
 		getMcpPort: () => mcpHandle?.port ?? null,
-	streamIsolated: streamHome.isolated,
+		getGateUnavailable: () => gateUnavailable,
+		getStagedCodemodePolicy: () => stagedCodemodePolicy,
+		getCodemodeStagingFailed: () => codemodeStagingFailed,
+		streamIsolated: streamHome.isolated,
 		bridgeTools: getBridgeTools,
 		hiddenBridgeTools,
 		fileLog,
@@ -1012,8 +1314,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		clearQuotaCache,
 	});
 
-	// AskAntigravity tool: one-shot delegation to agy (ported from
-	// pi-ask-antigravity). When both extensions are installed, the bridge wins
+	// AskAntigravity tool: one-shot delegation to agy. When both extensions are installed, the bridge wins
 	// and pi-ask-antigravity registers nothing (its load-time defer guard
 	// detects this package via import.meta.resolve). Opt-out: askTool=false
 	// (config file, AGY_ASK_TOOL, /agy ask, or the picker) skips registration
@@ -1021,7 +1322,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// Note: the active flag below is set regardless of askTool, so
 	// pi-ask-antigravity keeps deferring even then: off means NO delegation
 	// tool from either package, not a fallback to pi-ask-antigravity.
-	if (loadConfig().askTool) await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog));
+	if (loadConfig().askTool) {
+		await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog), () => gateUnavailable, () => realm.approvalGateTools());
+	}
 	// Web tools are opt-in (config.webTools, default off): Antigravity sessions
 	// already have native web tools; these serve NON-Antigravity providers.
 	if (loadConfig().webTools) registerWebTools(pi, { log: fileLog.log.bind(fileLog) });
@@ -1076,6 +1379,27 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
 	// Availability checks never block bridge startup. The setup offer owns
 	// prompting, deduplication, and failure containment.
+	// Startup credential hint (issue #81): marker files are only a hint, so
+	// when none exist fall back to `agy login --status` before warning. Runs
+	// fire-and-forget so a slow probe never delays the version check; the
+	// once-flag is set before the await so concurrent callers cannot double-warn.
+	async function checkAgyAuthHint(ctx: { ui: ExtensionUIContext; mode: string }): Promise<void> {
+		if (agyAuthHintWarned) return;
+		if (hasAntigravityAuthMetadata()) return;
+		agyAuthHintWarned = true;
+		try {
+			const status = await probeLoginStatus(binary);
+			if (status.status === "signed_in") return;
+			const authHint =
+				"No Antigravity credentials found on this machine (no credential files, and `agy login --status` does not report a signed-in account). Run `agy acp --login` before selecting an antigravity model.";
+			fileLog.log("auth-metadata", { found: false, status: status.status }, "warn");
+			if (ctx.mode === "tui") ctx.ui.notify(authHint, "warning");
+			else console.error(`[antigravity-bridge] ${authHint}`);
+		} catch (err) {
+			fileLog.log("auth-metadata", { error: String(err) }, "warn");
+		}
+	}
+
 	async function checkAgySetup(ctx: { ui: ExtensionUIContext; mode: string }, selectedEngine: Engine, explicit = false): Promise<void> {
 		try {
 			if (!isAgyInstalled(binary)) {
@@ -1093,16 +1417,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				if (explicit && ctx.mode === "tui") ctx.ui.notify(agyVersionMessage, "warning");
 				return;
 			}
+			// Soft, once-per-process login hint (issue #81): marker-file absence
+			// is only a hint, so the status probe decides in the background.
+			void checkAgyAuthHint(ctx);
 			const rawCheck = await checkAgyCliVersion(binary);
-			// Soft, once-per-process login hint: newer agy keeps tokens in the OS
-			// credential store, so marker-file absence is a hint, not proof.
-			if (!agyAuthHintWarned && !hasAntigravityAuthMetadata()) {
-				agyAuthHintWarned = true;
-				const authHint = "No Antigravity credentials found on this machine. Run `agy acp --login` before selecting an antigravity model (a keyring-only login may leave no credential files, in which case ignore this).";
-				fileLog.log("auth-metadata", { found: false }, "warn");
-				if (ctx.mode === "tui") ctx.ui.notify(authHint, "warning");
-				else console.error(`[antigravity-bridge] ${authHint}`);
-			}
 			const floor = selectedEngine === "acp" ? MIN_AGY_ACP_VERSION : MIN_AGY_VERSION;
 			const check = agyVersionVerdict(rawCheck.raw, floor);
 			if (check.status !== "unsupported") return;
@@ -1213,6 +1531,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			}
 		}
 		void checkAgySetup(ctx, setupEngine);
+		// Codemode native-tool routing policy (issue #86): the state is latched at
+		// each ACP spawn, after its routing hook actually merged (no hook is
+		// staged yet here). Only this session's own latch is cleared; another
+		// session's state on the shared realm is left alone.
+		stagedCodemodePolicy = undefined;
+		codemodeStagingFailed = false;
+		if (realmPolicyOwned) {
+			realm.setCodemodeNativePolicy(null);
+			realmPolicyOwned = false;
+		}
 		// Legacy cleanup: users who ran the old consent-gated patcher still
 		// carry pi.invokeTool in their installed pi. Inert, but tell them once
 		// and offer /agy patch-cleanup. Never auto-edits the install.
@@ -1256,7 +1584,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			const detail = (d as { msg?: string } | undefined)?.msg ?? "";
 			const routineAbort =
 				s === "call-tool-fail" &&
-				(detail.includes(FAIL_REASON_TURN_END) || detail.includes(FAIL_REASON_SHUTDOWN));
+				(detail.includes(FAIL_REASON_TURN_END) ||
+					detail.includes(FAIL_REASON_SHUTDOWN) ||
+					detail.includes(FAIL_REASON_AGENT_END));
 			const level = !failures.has(s)
 				? s === "call-tool" || s === "call-tool-ok"
 					? "info"
@@ -1314,7 +1644,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			const extras = resolveDirectToolExtras(engine, leanAgent);
 			const split = bridgeCatalogSplit(authorized, { mode, lean: leanAgent, extras });
 			const directDefs = codemode ? [...codemode.direct] : [...split.directDefs];
-			const tools = [...directDefs];
+			const tools: McpToolDef[] = [...directDefs];
 			const proxiedForInfo = leanAgent ? authorized : codemode ? codemode.proxied : split.proxiedForInfo;
 			if (mode !== "none" && proxiedForInfo.length > 0) {
 				tools.push(bridgeToolInfoDef(proxiedForInfo), bridgeCallToolDef());
@@ -1324,6 +1654,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					name: ACTIVATE_SKILL_TOOL_NAME,
 					description: `Activate a pi Agent Skill by name. Catalog:\n${catalogSummary(skills)}`,
 					inputSchema: activateSkillSchema(skills) as object,
+					annotations: READ_ONLY_ANNOTATIONS,
 				});
 			}
 			// Bridge-local, like activate_skill: answered from the escalation
@@ -1338,8 +1669,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					properties: { callId: { type: "string", description: "callId from the STILL RUNNING answer" } },
 					required: ["callId"],
 				},
+				annotations: READ_ONLY_ANNOTATIONS,
 			});
-			if (extras.size > 0 && mode !== "codemode") {
+			if (extras.size > 0) {
 				// agy acp silently drops large tool declarations over its per-model
 				// byte budget (fc95fd3), so the FULL tools/list size is the number a
 				// user needs when an extra or a default goes missing. Measured here,
@@ -1362,7 +1694,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (name === POLL_TOOL_NAME) {
 				const wanted = typeof args.callId === "string" ? args.callId : "";
 				mcpLog("poll-tool", { callId: wanted });
-				return answerPoll(roundTrips, wanted, signal, mcpLog);
+				return answerPoll(roundTrips, wanted, signal, mcpLog, { handoffAfter: loadConfig().pollHandoffAfter });
 			}
 			if (name === TOOL_INFO_TOOL_NAME) {
 				const authorized = getBridgeTools();
@@ -1382,7 +1714,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					// deadline with a poll handle; pi keeps executing meanwhile.
 					if (!("escalated" in r)) return r;
 					mcpLog("call-tool-escalated", { name: targetName, callId: r.callId });
-					return formatEscalatedAck(r);
+					return formatEscalatedAck(r, { immediateHandoff: loadConfig().pollHandoffAfter === 0 });
 				});
 			if (name === CALL_TOOL_NAME) {
 				const parsed = parseBridgeCallRequest(args, getBridgeTools());
@@ -1481,12 +1813,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						fileLog.log("approval-gate-agy-version-unverified", { version: cli.raw }, "warn");
 					}
 				}
-				if (mode === "dedicated") {
-					// The explicit antigravity_approve variant is planned; until it
-					// ships, dedicated stages the same shadow tools. Say so, so the
-					// config value never lies silently.
-					fileLog.log("approval-dedicated-as-shadow", {}, "warn");
-				}
 				// Legacy cleanup (issue #5): 1.6.x staged the gate into the shared
 				// workspace hooks.json, where standalone IDE/CLI sessions load it.
 				// Staging now lives in the session-private add-dir; sweep groups left
@@ -1500,7 +1826,20 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					// Gate off: drop this session's private hooks file.
 					const unstaged = removeGateHooks();
 					if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
+					realm.setApprovalGateTools("changes");
 				} else {
+					const shadowCheckNames = GATE_TOOL_KINDS.filter((name) => !registeredShadowTools.has(name));
+					const collisions = mode === "shadow" ? findToolCollisions(pi.getAllTools(), shadowCheckNames) : [];
+					if (collisions.length > 0) {
+						const summary = collisions
+							.map((c) => `${c.name} (${c.path || c.source || "unknown source"})`)
+							.join(", ");
+						const reason = `shadow approval gate collides with ${summary}; set approvals.gateMode to "dedicated" or disable the conflicting extension`;
+						removeGateHooks();
+						gateUnavailable = reason;
+						fileLog.log("approval-shadow-collision", { collisions }, "error");
+						return;
+					}
 					// Script: per-realm file; 0600 because the realm token is
 					// embedded (peer review 2026-09-07). Re-stage idempotently so
 					// a partial failure on an earlier session never leaves the
@@ -1518,28 +1857,59 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					);
 					// Private per-realm staging (issue #5 isolation): the gate group goes
 					// into the bridge add-dir that ONLY this process's agy receives.
+					const gateTools = cfg.approvals.gateTools;
+					// Latch the coverage the hooks are staged with: the approval server
+					// and AskAntigravity read this value, never live config, so a
+					// mid-session change cannot drift from the staged matcher.
+					realm.setApprovalGateTools(gateTools);
 					const staged = stageGateHooks(bridgeMcpConfigDir(), {
 						port: r.handle.port,
 						token: r.handle.realmToken,
 						scriptPath,
 						parkBudgetMs: APPROVAL_PARK_MS,
+						gateTools,
 					});
 					fileLog.log("approval-staged", { mode, script: scriptPath, ...staged }, staged.wrote ? "info" : "debug");
 
-					// Shadow bases: factory twins of pi's own builtins (public API).
+					// Gate bases: factory twins of pi's own builtins (public API).
 					// pi.getAllTools() is unusable here: it returns ToolInfo, which
-					// strips execute. Marker calls never execute; non-marker calls
-					// delegate to the twins, so behavior matches the standard
-					// builtins. The shadow replaces bash for EVERY model, so the
-					// twin gets the same shellCommandPrefix/shellPath settings pi
-					// gives its own bash (session-level bash-operations overrides
-					// are still not inherited; documented in README).
+					// strips execute. Shadow mode delegates non-marker calls to the
+					// twins (keeping shellCommandPrefix/shellPath); dedicated mode
+					// uses only label and parameter schema and never executes locally.
 					const gateCwd = process.cwd();
-					const bases: Record<string, AnyToolDefinition> = {
-						bash: createBashToolDefinition(gateCwd, bashSettingsOptions(pi)) as unknown as AnyToolDefinition,
+					const toolBase: AnyToolDefinition = {
+						name: DEDICATED_GATE_TOOLS.tool,
+						label: "Tool",
+						description: "",
+						parameters: Type.Object({
+							tool: Type.String({ description: "agy native tool name." }),
+							path: Type.Optional(Type.String({ description: "File path argument, when the call carries one." })),
+							args: Type.Optional(Type.Any({ description: "Raw agy tool arguments." })),
+						}),
+						execute: async () => {
+							throw new Error("approval gate: agy_tool never executes locally.");
+						},
+					} as unknown as AnyToolDefinition;
+					const bases: Record<GateAllKind, AnyToolDefinition> = {
+						bash: (mode === "shadow"
+							? createBashToolDefinition(gateCwd, bashSettingsOptions(pi))
+							: createBashToolDefinition(gateCwd)) as unknown as AnyToolDefinition,
 						write: createWriteToolDefinition(gateCwd) as unknown as AnyToolDefinition,
 						edit: createEditToolDefinition(gateCwd) as unknown as AnyToolDefinition,
+						read: createReadToolDefinition(gateCwd) as unknown as AnyToolDefinition,
+						tool: toolBase,
 					};
+					// Shadow mode only shadows the mutating builtins; read/tool are
+					// dedicated-only whatever the gate mode (issue #79).
+					const shadowKinds: GateToolKind[] = mode === "shadow" ? [...GATE_TOOL_KINDS] : [];
+					const dedicatedKinds: GateAllKind[] =
+						mode === "dedicated"
+							? gateTools === "all"
+								? [...GATE_TOOL_KINDS, ...DEDICATED_ONLY_GATE_KINDS]
+								: [...GATE_TOOL_KINDS]
+							: gateTools === "all"
+								? [...DEDICATED_ONLY_GATE_KINDS]
+								: [];
 					const askMode = cfg.approvals.mode;
 					const policy: GatePolicy = async ({ tool, params, ctx }) => {
 						if (askMode === "allow") return { allow: true };
@@ -1567,14 +1937,44 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						return ok ? { allow: true } : { allow: false, reason: `declined in pi (agy ${tool})` };
 					};
 					const handle = r.handle;
-					for (const [name, base] of Object.entries(bases)) {
+					for (const kind of shadowKinds) {
 						pi.registerTool(
-							createShadowTool(base, policy, { verifyTicket: (t) => handle.approvals.has(t) }),
+							createShadowTool(bases[kind], policy, { verifyTicket: (t) => handle.approvals.has(t) }),
+						);
+						registeredShadowTools.add(kind);
+					}
+					for (const kind of dedicatedKinds) {
+						pi.registerTool(
+							createDedicatedGateTool(kind, bases[kind], policy, { verifyTicket: (t) => handle.approvals.has(t) }),
 						);
 					}
-					// The park is wired ONLY after the shadows are registered: an
+					if (dedicatedKinds.length > 0) {
+						const registeredNames = new Set(pi.getAllTools().map((t) => t.name));
+						const dropped = dedicatedKinds.map((kind) => DEDICATED_GATE_TOOLS[kind]).filter((name) => !registeredNames.has(name));
+						if (dropped.length > 0) {
+							const reason = `dedicated approval gate tools were filtered out by pi (${dropped.join(", ")}); add them to --tools or avoid --no-tools`;
+							removeGateHooks();
+							gateUnavailable = reason;
+							fileLog.log("approval-dedicated-filtered", { dropped }, "error");
+							return;
+						}
+						// Info, not warn: the toast repeated a deliberate two-knob choice on
+						// every session start (issue #80); /agy doctor shows the state.
+						if (askMode === "allow") {
+							fileLog.log(
+								"approval-dedicated-allow",
+								{
+									message: `dedicated gate mode with approvals.mode=allow leaves ${dedicatedKinds.map((kind) => DEDICATED_GATE_TOOLS[kind]).join("/")} ungated by third-party extensions`,
+								},
+								"info",
+							);
+						}
+					}
+					// The park is wired ONLY after the gate tools are registered: an
 					// approval toolUse must never dispatch to the REAL builtin and
 					// execute locally.
+					roundTrips.approvalGateMode = mode === "dedicated" ? "dedicated" : "shadow";
+					roundTrips.approvalGateTools = gateTools;
 					roundTrips.approvalPark = handle.approvals;
 					gateUnavailable = undefined;
 				}
@@ -1596,11 +1996,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// exit. The drivers are process-lifetime singletons; closing them with
 			// "shutdown" latched them permanently and every later turn failed with
 			// "ACP driver is shut down." (regression 2026-09-07). Recycle kills the
-			// connection now; the next turn respawns it. event.reason is
-			// deliberately ignored: recycle is correct even on real process exit
-			// ("quit") - the connection kill is identical and nothing runs after.
+			// connection now; the next turn respawns it. Always release the staged
+			// home here so /reload never leaks old-factory dirs; surviving drivers
+			// re-stage at the exact same path via their fixed #homeTag.
 			await streamDriver.close("recycle", "session shutdown");
 			await acpDriver.close("recycle", "session shutdown");
+			acpDriver.releaseHome();
 			roundTrips.failAll(FAIL_REASON_SHUTDOWN);
 			await h?.close();
 			hiddenBridgeTools.clear();
@@ -1626,6 +2027,11 @@ interface AgyCommandCtx {
 	/** Lean latch (engine acp + opt-in), same lifetime as engine. */
 	leanAgent: boolean;
 	getMcpPort: () => number | null;
+	getGateUnavailable: () => string | undefined;
+	/** Codemode routing policy state last staged into an ACP home (undefined: none yet). */
+	getStagedCodemodePolicy: () => CodemodePolicyState | undefined;
+	/** Whether the last codemode routing hook staging attempt failed. */
+	getCodemodeStagingFailed: () => boolean;
 	/** stream-json MCP-home isolation state (issue #14): false when the CLI
 	 *  refused --gemini_dir or a sandbox override kept the legacy path. */
 	streamIsolated: boolean;
@@ -1658,6 +2064,7 @@ interface PendingConfig {
 	systemPrompt?: boolean;
 	autoRotateAccounts?: boolean;
 	acp?: Partial<AcpConfig>;
+	approvals?: GateConfig;
 }
 
 type HandoffUiMode = HandoffMode | "off";
@@ -1680,18 +2087,18 @@ function doctorDirectToolsLines(ctx: AgyCommandCtx): string[] {
 	if (names.length === 0) return [];
 	if (ctx.engine !== "acp") return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive on stream-json (ACP-only)`];
 	if (ctx.leanAgent) return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive under lean agent`];
-	if (loadConfig().bridgeTools === "codemode") return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive in codemode mode (the catalog is codemode-only)`];
+	const mode = loadConfig().bridgeTools;
 	const authorized = ctx.bridgeTools();
 	const live: string[] = [];
 	const ignored: string[] = [];
 	for (const name of names) {
-		if (name === "codemode") ignored.push("codemode (stays proxied, issue #57)");
+		if (name === "codemode" && mode !== "codemode") ignored.push("codemode (stays proxied, issue #57)");
 		else if (authorized.some((tool) => tool.name === name)) live.push(name);
 		else ignored.push(`${name} (not active in pi)`);
 	}
 	// The one number a user needs when agy silently drops a declaration over
 	// its per-model byte budget (fc95fd3): the full direct-catalog size.
-	const { directDefs } = bridgeCatalogSplit(authorized, { mode: loadConfig().bridgeTools, lean: ctx.leanAgent, extras: resolveDirectToolExtras(ctx.engine, ctx.leanAgent) });
+	const { directDefs } = bridgeCatalogSplit(authorized, { mode, lean: ctx.leanAgent, extras: resolveDirectToolExtras(ctx.engine, ctx.leanAgent) });
 	const size = `direct declarations ${Buffer.byteLength(JSON.stringify(directDefs))} bytes`;
 	const parts = [
 		live.length > 0 ? `live: ${live.join(", ")}` : "no live names",
@@ -1734,6 +2141,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("lean agent:", config.engine === "acp" ? (config.acp.leanAgent ? "on (restart applies to flip)" : "off") : "off (ACP engine only)"),
 		row("handoff:", handoffUiMode(config)),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
+		row("ACP elicitation:", config.acp.elicitation ? "on" : "off"),
 		// issue #23: unparseable hand-edited values must not fail silently.
 		...(config.parseWarnings ?? []).map((w, i) => row(i === 0 ? "config warnings:" : "", w)),
 	];
@@ -1758,7 +2166,7 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor, accounts, image, settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|accounts [list|save|use|login|remove|auto]|image [on|off|<prompt>]|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|lean on|off|tools [hide|show <name>|reset]|web on|off|handoff digest|full|sync|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
+			"Antigravity provider: doctor, accounts, image, settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|accounts [list|save|use|login|remove|auto]|image [on|off|<prompt>]|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|sessions|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|lean on|off|tools [hide|show <name>|reset]|web on|off|handoff digest|full|sync|off|system-prompt on|off|elicitation on|off|timeout <1-1440|off>|patch-cleanup|clear]",
 		handler: async function agyHandler(args: string, cmdCtx: ExtensionCommandContext): Promise<void> {
 			const ui = cmdCtx.ui;
 			if (ui) ctx.setActiveUi(ui);
@@ -1772,6 +2180,106 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				ctx.store.clear();
 				ctx.pendingCompactionHandoff.clear();
 				ui?.notify("Cleared all antigravity session bindings.", "info");
+				return;
+			}
+			if (sub === "sessions") {
+				if (ctx.engine !== "acp") {
+					ui?.notify("sessions import requires the ACP engine. /agy engine acp, then restart pi.", "warning");
+					return;
+				}
+				if (ctx.acpDriver.activeHandle) {
+					ui?.notify("Wait for the current Antigravity turn to finish before listing sessions.", "warning");
+					return;
+				}
+				let sessions: Awaited<ReturnType<AcpDriver["listSessions"]>>;
+				try {
+					sessions = await ctx.acpDriver.listSessions(cmdCtx.cwd);
+				} catch (err) {
+					ui?.notify(`Could not list Antigravity sessions: ${err instanceof Error ? err.message : String(err)}`, "error");
+					return;
+				}
+				if (sessions.length === 0) {
+					ui?.notify("No saved Antigravity sessions found.", "info");
+					return;
+				}
+				const shown = sessions.slice(0, 30);
+				const labels = shown.map((session, index) => {
+					const title = session.title?.trim() || "(untitled)";
+					const when = session.updatedAt ? ` ${session.updatedAt}` : "";
+					return `${index + 1}. ${title}${when} [${session.sessionId.slice(0, 8)}]`;
+				});
+				const listing = `showing ${shown.length} of ${sessions.length}`;
+				if (!ui) {
+					console.log([`antigravity sessions (${listing}):`, ...labels].join("\n"));
+					return;
+				}
+				const picked = await withDialogLock(() =>
+					ui.select(`Import an Antigravity session into a new Pi session (${listing})`, labels),
+				);
+				if (picked === undefined) return;
+				const pickedIndex = labels.indexOf(picked);
+				if (pickedIndex < 0) return;
+				const target = shown[pickedIndex]!;
+				const updatedMs = target.updatedAt ? Date.parse(target.updatedAt) : Number.NaN;
+				const importer = new SessionReplayImporter({
+					timestamp: Number.isFinite(updatedMs) ? updatedMs : undefined,
+				});
+				const model = cmdCtx.model?.provider === "antigravity" ? cmdCtx.model.id : "gemini-4-neon";
+				let forkedId: string;
+				try {
+					forkedId = await ctx.acpDriver.replaySession(target.sessionId, target.cwd || cmdCtx.cwd, (update) =>
+						importer.push(update, { model, sessionId: target.sessionId }),
+					);
+				} catch (err) {
+					ui.notify(`Could not import session ${target.sessionId.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`, "error");
+					return;
+				}
+				const messages = importer.finish({ model, sessionId: target.sessionId });
+				if (messages.length === 0) {
+					ui.notify(`Antigravity session ${target.sessionId.slice(0, 8)} replayed no messages; import cancelled.`, "warning");
+					return;
+				}
+				const title = target.title?.trim();
+				const created = await cmdCtx.newSession({
+					setup: async (sessionManager) => {
+						for (const message of messages) sessionManager.appendMessage(message);
+						if (title) sessionManager.appendSessionInfo(title);
+					},
+					withSession: async (replacedCtx) => {
+						const sid = (replacedCtx.sessionManager as { getSessionId?: () => string }).getSessionId?.();
+						if (!sid) {
+							replacedCtx.ui.notify("Could not determine the new Pi session id; Antigravity session not bound.", "error");
+							return;
+						}
+						const key = sessionKey({ sessionId: sid }, replacedCtx.cwd, ctx.engine, ctx.leanAgent);
+						const last = messages[messages.length - 1];
+						ctx.store.set(key, {
+							conversationId: forkedId,
+							lastStepIdx: -1,
+							lastMessageCount: messages.length,
+							...(last ? { digestBoundary: boundaryFingerprint(last) } : {}),
+						});
+						replacedCtx.ui.notify(
+							`Imported Antigravity session "${title || target.sessionId.slice(0, 8)}" (${messages.length} messages, forked copy). Select an antigravity model to continue it.`,
+							"info",
+						);
+					},
+				});
+				if (created.cancelled) ui.notify("Session import cancelled.", "info");
+				return;
+			}
+			if (sub === "elicitation") {
+				if (val === "on" || val === "off") {
+					const next = saveConfig({ acp: { elicitation: val === "on" } });
+					ui?.notify(
+						next.acp.elicitation
+							? "ACP elicitation on. The next ACP connection advertises form elicitation and routes agy questions through Pi dialogs; an idle connection reconnects automatically on next use."
+							: "ACP elicitation off. The next ACP connection does not advertise form elicitation and agy falls back to chat text; an idle connection reconnects automatically on next use.",
+						"info",
+					);
+				} else {
+					ui?.notify(`ACP elicitation: ${loadConfig().acp.elicitation ? "on" : "off"}\nusage: /agy elicitation on|off`, "info");
+				}
 				return;
 			}
 			if (sub === "patch-cleanup") {
@@ -1926,7 +2434,54 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					for (const entry of snap.lifecycle.slice(-5)) lines.push(`    ${entry}`);
 				}
 				if (engine === "acp") lines.push("  acp transport: agy acp (shared CLI authentication, isolated MCP home)");
-			if (engine === "acp" && resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off"
+			const resolvedGateMode = resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions());
+			const gateProblem = ctx.getGateUnavailable();
+			if (gateProblem) {
+				lines.push(`  approval gate: UNAVAILABLE (${gateProblem})`);
+			} else if (resolvedGateMode === "dedicated") {
+				lines.push(
+					`  approval gate: dedicated (agy_bash, agy_write, agy_edit${config.approvals.gateTools === "all" ? ", agy_read, agy_tool" : ""}); third-party extensions matching bash/write/edit do not gate these calls, so approvals.mode=${config.approvals.mode} is the sole policy${config.approvals.mode === "allow" ? " (agy_* calls are NOT gated)" : ""}`,
+				);
+			}
+			// Codemode native-tool routing policy (issue #86, extra rules #88).
+			if (config.codemodeNativeTools === "deny") {
+				const scopeOk = engine === "acp" && config.bridgeTools === "codemode" && !config.acp.leanAgent;
+				const staged = ctx.getStagedCodemodePolicy();
+				let fresh: CodemodePolicyState | null | undefined;
+				const freshState = () => {
+					if (fresh !== undefined) return fresh;
+					fresh = scopeOk ? (() => {
+						try {
+							return activeCodemodePolicy(pi.getActiveTools(), { rules: config.codemodeNativeRules, elicitation: config.acp.elicitation });
+						} catch {
+							return null;
+						}
+					})() : null;
+					return fresh;
+				};
+				const policyState = staged ?? freshState();
+				if (policyState) {
+					const changed = staged !== undefined && JSON.stringify(staged) !== JSON.stringify(freshState());
+					lines.push(
+						`  codemode native tools: denied via PreToolUse policy (read=${policyState.read}, write=${policyState.write}, edit=${policyState.edit}, shell=${policyState.shell ?? "none"})${staged === undefined ? " (applies on next ACP connection)" : changed ? " (config or tools changed; applies on next ACP connection)" : ""}`,
+					);
+					for (const rule of policyState.rules ?? []) {
+						const target = rule.pi ?? "always";
+						lines.push(
+							`  codemode native rule: ${rule.native} -> ${target} (${rule.denied ? "denied" : `skipped: ${rule.skipped ?? "inactive"}`})`,
+						);
+					}
+				} else if (ctx.getCodemodeStagingFailed()) {
+					lines.push("  codemode native tools: policy inactive (staging failed; see the bridge log)");
+				} else {
+					lines.push(
+						`  codemode native tools: policy inactive (${scopeOk ? "codemode tool is not active" : "needs engine acp, bridgeTools codemode, lean off"})`,
+					);
+				}
+			} else if (Object.keys(config.codemodeNativeRules).length > 0) {
+				lines.push(`  codemode native rules: ignored (codemodeNativeTools is not "deny")`);
+			}
+			if (engine === "acp" && resolvedGateMode !== "off"
 				&& rawCliCheck.status === "ok" && agyVersionVerdict(rawCliCheck.raw, "1.5.12").status === "unsupported") {
 				// Same condition as the session_start wiring warn, surfaced here
 				// because a daily-log-only signal is easy to miss (review S2).
@@ -2577,7 +3132,7 @@ async function openQuotaModal(
 	return showQuotaModal(ui, {
 		accountLabel: acct.label,
 		initial: ctx.getQuotaCache(acct.key),
-		fetchQuota: isAgyInstalled(bin) ? () => fetchAgyQuota(bin) : undefined,
+		fetchQuota: isAgyInstalled(bin) ? () => fetchAgyQuota(bin, usageCachePath(), true) : undefined,
 		canGoBack,
 		onFetched: (report, fetchedAt) => ctx.setQuotaCache(acct.key, report, fetchedAt),
 	});
@@ -2643,6 +3198,14 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			values: ["auto-approved", "prompt"],
 		},
 		{
+			id: "gate-tools",
+			label: "Approval gate covers",
+			description:
+				"Applies only when the approval gate is active (approvals.gateMode, see /agy doctor). changes (default): commands, file writes and edits need approval. all: every Antigravity native tool also needs it, such as file reads, web search and subagents. Turns are slower and use more tokens, approvals.mode ask shows a dialog for each call, and AskAntigravity is refused. Rules for the added tools must match agy_read and agy_tool. Takes effect on the next session start.",
+			currentValue: config.approvals.gateTools,
+			values: ["changes", "all"],
+		},
+		{
 			id: "ask",
 			label: "AskAntigravity tool",
 			description:
@@ -2664,7 +3227,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			description:
 				"AskAntigravity one-shot delegation tool: model used when its caller omits the model param. Callers may override per call; this is only the fallback. flash/pro/gemini, or an exact id. Does not affect the provider model you pick in /model.",
 			currentValue: config.defaultModel,
-			values: ["flash", "pro", "gemini", "gemini-4-hydrogen"],
+			values: ["flash", "pro", "gemini", "gemini-helium"],
 		},
 		{
 			id: "thinking",
@@ -2726,8 +3289,16 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			id: "acp-lean-agent",
 			label: "ACP lean agent",
 			description:
-				"ACP engine only. Spawn agy with a staged lean agent: default components excluded, no native file/command/subagent tools, the bridge MCP surface only (a much smaller first-turn context). Tool protocol rides the agent body; prompt notes are suppressed. Restart applies; a flip starts a fresh conversation. Bridge-surface changes after a spawn (/agy bridge, /agy tools) leave the staged body stale until the next pi start.",
+				"ACP engine only. Spawn agy with a staged lean agent: default components excluded, no native file/command/subagent tools, the bridge MCP surface plus native read_file for offloaded images (a much smaller first-turn context). Tool protocol rides the agent body; prompt notes are suppressed. Restart applies; a flip starts a fresh conversation.",
 			currentValue: config.acp.leanAgent ? "on" : "off",
+			values: ["off", "on"],
+		},
+		{
+			id: "acp-elicitation",
+			label: "ACP elicitation",
+			description:
+				"Advertise ACP form elicitation and answer agy's structured questions through Pi dialogs. Off by default: agy asks in normal chat text until enabled. The next connection applies a change; an idle connection reconnects automatically.",
+			currentValue: config.acp.elicitation ? "on" : "off",
 			values: ["off", "on"],
 		},
 	];
@@ -2753,6 +3324,8 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 							pending.defaultModel = newValue;
 						} else if (id === "thinking") {
 							pending.defaultThinking = newValue as ThinkingTier;
+						} else if (id === "gate-tools") {
+							pending.approvals = { ...config.approvals, gateTools: newValue as GateTools };
 						} else if (id === "ask") {
 							pending.askTool = newValue === "on";
 						} else if (id === "web") {
@@ -2780,6 +3353,11 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 							pending.acp = {
 								...pending.acp,
 								sessionRetryOnTimeout: newValue === "on",
+							};
+						} else if (id === "acp-elicitation") {
+							pending.acp = {
+								...pending.acp,
+								elicitation: newValue === "on",
 							};
 						}
 					},
@@ -2835,6 +3413,8 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 						? `ACP session/new retry=${next.acp.sessionRetryOnTimeout ? "on" : "off"}`
 						: null,
 					pending.acp?.leanAgent !== undefined ? `ACP lean agent=${next.acp.leanAgent ? "on" : "off"} (restart applies)` : null,
+					pending.acp?.elicitation !== undefined ? `ACP elicitation=${next.acp.elicitation ? "on" : "off"}` : null,
+					pending.approvals?.gateTools !== undefined ? `gateTools=${next.approvals.gateTools}` : null,
 				]
 					.filter(Boolean)
 					.join(", ");
@@ -2860,6 +3440,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 		}
 		return;
 	}
+
 
 }
 

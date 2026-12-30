@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	READ_ONLY_ANNOTATIONS,
 	bridgeCallToolDef,
 	bridgeToolInfoDef,
 	bridgeCatalogSplit,
@@ -9,7 +10,7 @@ import {
 	parseBridgeCallRequest,
 	partitionBridgeTools,
 	serializeToolSchema,
-} from "../src/bridge-catalog.js";
+} from "../src/bridge-catalog.ts";
 
 const all = [
 	{ name: "web_search", sourceInfo: { source: "pi-web-search" } },
@@ -19,6 +20,9 @@ const all = [
 	{ name: "AskAntigravity", sourceInfo: { source: "pi-antigravity-bridge" } },
 	{ name: "agy_web_search", sourceInfo: { source: "pi-antigravity-bridge" } },
 	{ name: "agy_read_url", sourceInfo: { source: "pi-antigravity-bridge" } },
+	{ name: "agy_bash", sourceInfo: { source: "pi-antigravity-bridge" } },
+	{ name: "agy_write", sourceInfo: { source: "pi-antigravity-bridge" } },
+	{ name: "agy_edit", sourceInfo: { source: "pi-antigravity-bridge" } },
 	{ name: "bridge_tool_info", sourceInfo: { source: "pi-antigravity-bridge" } },
 	{ name: "bridge_call_tool", sourceInfo: { source: "pi-antigravity-bridge" } },
 	{ name: "bash", sourceInfo: { source: "builtin" } },
@@ -265,6 +269,87 @@ describe("codemodeCatalog projection", () => {
 	});
 });
 
+describe("deterministic ordering and read-only annotations (issue #70)", () => {
+	it("produces byte-identical directDefs and bridgeToolInfoDef output regardless of input order", () => {
+		const toolsA = [
+			{ name: "read", sourceInfo: { source: "builtin", path: "builtin:read" } },
+			{ name: "z_ext", description: "Z tool", sourceInfo: { source: "ext" } },
+			{ name: "bash", sourceInfo: { source: "builtin", path: "builtin:bash" } },
+			{ name: "a_ext", description: "A tool", sourceInfo: { source: "ext" } },
+			{ name: "grep", sourceInfo: { source: "builtin", path: "builtin:grep" } },
+			{ name: "M_ext", description: "M tool", sourceInfo: { source: "ext" } },
+		];
+		const toolsB = [...toolsA].reverse();
+		const toolsC = [toolsA[3], toolsA[5], toolsA[0], toolsA[4], toolsA[1], toolsA[2]];
+
+		const splitA = bridgeCatalogSplit(toolsA, { mode: "all", lean: false });
+		const splitB = bridgeCatalogSplit(toolsB, { mode: "all", lean: false });
+		const splitC = bridgeCatalogSplit(toolsC, { mode: "all", lean: false });
+		expect(JSON.stringify(splitA.directDefs)).toBe(JSON.stringify(splitB.directDefs));
+		expect(JSON.stringify(splitA.directDefs)).toBe(JSON.stringify(splitC.directDefs));
+		// Codepoint order puts uppercase before lowercase and keeps direct sorted.
+		expect(splitA.directDefs.map((t) => t.name)).toEqual(["bash", "grep", "read"]);
+
+		const infoA = bridgeToolInfoDef(splitA.proxiedForInfo);
+		const infoB = bridgeToolInfoDef(splitB.proxiedForInfo);
+		const infoC = bridgeToolInfoDef(splitC.proxiedForInfo);
+		expect(JSON.stringify(infoA)).toBe(JSON.stringify(infoB));
+		expect(JSON.stringify(infoA)).toBe(JSON.stringify(infoC));
+		expect(infoA.description).toContain("M_ext, a_ext, z_ext");
+
+		const starA = formatBridgeToolInfo(splitA.proxiedForInfo, ["*"]);
+		const starB = formatBridgeToolInfo(splitB.proxiedForInfo, ["*"]);
+		const starC = formatBridgeToolInfo(splitC.proxiedForInfo, ["*"]);
+		expect(starA.content[0].text).toBe(starB.content[0].text);
+		expect(starA.content[0].text).toBe(starC.content[0].text);
+		expect(starA.content[0].text).toBe("Available extension tools (3): M_ext, a_ext, z_ext");
+	});
+
+	it("sorts bridgeToolInfoDef names before truncation so the visible subset is stable", () => {
+		const many = Array.from({ length: 250 }, (_, i) => ({ name: `ext_tool_${String(249 - i).padStart(3, "0")}_padding_name` }));
+		const reversed = [...many].reverse();
+		const defA = bridgeToolInfoDef(many);
+		const defB = bridgeToolInfoDef(reversed);
+		expect(defA.description).toBe(defB.description);
+		expect(defA.description).toContain("ext_tool_000_padding_name, ext_tool_001_padding_name");
+	});
+
+	it("marks only strict builtin read-only tools and bridge_tool_info with readOnlyHint", () => {
+		const tools = [
+			{ name: "read", sourceInfo: { source: "builtin", path: "builtin:read" } },
+			{ name: "grep", sourceInfo: { source: "builtin", path: "builtin:grep" } },
+			{ name: "find", sourceInfo: { source: "builtin", path: "builtin:find" } },
+			{ name: "ls", sourceInfo: { source: "builtin", path: "builtin:ls" } },
+			{ name: "bash", sourceInfo: { source: "builtin", path: "builtin:bash" } },
+			{ name: "edit", sourceInfo: { source: "builtin", path: "builtin:edit" } },
+			{ name: "write", sourceInfo: { source: "builtin", path: "builtin:write" } },
+			{ name: "codemode", sourceInfo: { source: "builtin", path: "builtin:codemode" } },
+		];
+		const { directDefs } = bridgeCatalogSplit(tools, { mode: "all", lean: false });
+		const byName = new Map(directDefs.map((t) => [t.name, t]));
+		for (const ro of ["read", "grep", "find", "ls"]) {
+			expect(byName.get(ro)?.annotations).toEqual(READ_ONLY_ANNOTATIONS);
+		}
+		for (const rw of ["bash", "edit", "write"]) {
+			expect(byName.get(rw)?.annotations).toBeUndefined();
+		}
+
+		const cmSplit = bridgeCatalogSplit(tools, { mode: "codemode", lean: false });
+		expect(cmSplit.directDefs.find((t) => t.name === "codemode")?.annotations).toBeUndefined();
+
+		// Extension overriding a builtin name must never receive readOnlyHint.
+		const spoofed = [{ name: "read", sourceInfo: { source: "extension", path: "ext:read" } }];
+		expect(bridgeCatalogSplit(spoofed, { mode: "all", lean: false }).directDefs[0]?.annotations).toBeUndefined();
+
+		// Missing builtin path must also stay unannotated (fail closed).
+		const noPath = [{ name: "read", sourceInfo: { source: "builtin" } }];
+		expect(bridgeCatalogSplit(noPath, { mode: "all", lean: false }).directDefs[0]?.annotations).toBeUndefined();
+
+		expect(bridgeToolInfoDef([]).annotations).toEqual(READ_ONLY_ANNOTATIONS);
+		expect(bridgeCallToolDef().annotations).toBeUndefined();
+	});
+});
+
 describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 	const mcpTool = (name: string, path = "builtin:mcp") => ({ name, sourceInfo: { source: "builtin", path } });
 	const tools = [
@@ -288,22 +373,28 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 			"mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "codemode",
 		]);
 		expect(names(bridgedPiTools(tools, active, "all", new Set(), "acp"))).toEqual([
-			"mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "read", "bash", "codemode",
+			"mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "read", "bash", "powershell", "codemode",
 		]);
 	});
 
-	it("keeps core non-default builtins out of all mode; codemode bridges when active (issue #55)", () => {
+	it("bridges powershell directly on ACP all mode, keeps core builtins out of stream-json (issue #83)", () => {
+		// powershell is a core file/shell builtin (Windows-only, opt-in via
+		// defaultTools/--tools): it rides the direct catalog on ACP like bash,
+		// while stream-json keeps every core builtin out.
+		expect(names(bridgedPiTools(tools, active, "all", new Set(), "acp"))).toContain("powershell");
+		expect(names(bridgedPiTools(tools, active, "all", new Set(), "stream-json"))).not.toContain("powershell");
+		expect(names(bridgedPiTools(tools, active, "all", new Set(), "stream-json"))).not.toContain("bash");
+		// Inactive powershell never bridges (non-Windows / default toolset).
+		expect(names(bridgedPiTools(tools, ["read", "bash"], "all", new Set(), "acp"))).not.toContain("powershell");
 		for (const engine of ["stream-json", "acp"] as const) {
-			const result = names(bridgedPiTools(tools, active, "all", new Set(), engine));
-			expect(result).not.toContain("powershell");
-			expect(result).toContain("codemode");
+			expect(names(bridgedPiTools(tools, active, "all", new Set(), engine))).toContain("codemode");
 		}
 	});
 
 	it("all mode routes codemode through the proxied pair on both engines (issue #55)", () => {
 		for (const engine of ["stream-json", "acp"] as const) {
 			const { direct, proxied } = partitionBridgeTools(bridgedPiTools(tools, active, "all", new Set(), engine));
-			expect(direct.map((t) => t.name)).toEqual(engine === "acp" ? ["read", "bash"] : []);
+			expect(direct.map((t) => t.name)).toEqual(engine === "acp" ? ["read", "bash", "powershell"] : []);
 			expect(proxied.map((t) => t.name)).toContain("codemode");
 		}
 	});
@@ -361,7 +452,7 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 
 	it("routes builtin MCP tools to the proxied pair, never direct", () => {
 		const { direct, proxied } = partitionBridgeTools(bridgedPiTools(tools, active, "all", new Set(), "acp"));
-		expect(direct.map((t) => t.name)).toEqual(["read", "bash"]);
+		expect(direct.map((t) => t.name)).toEqual(["read", "bash", "powershell"]);
 		expect(proxied.map((t) => t.name)).toEqual(["mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "codemode"]);
 	});
 
@@ -390,12 +481,80 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 			expect(proxiedForInfo.map((t) => t.name)).toEqual(["codemode"]);
 		});
 
-		it("codemode mode: extras stay in the pair listing even when the file names them", () => {
-			// The divergence Claude caught: listTools takes the codemodeCatalog
-			// branch (extras inert) while the old info handler still promoted.
+		it("codemode mode: extras promote to directDefs and leave the pair listing", () => {
 			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode: "codemode", lean: false, extras });
-			expect(directDefs.map((t) => t.name)).toEqual(["codemode"]);
-			expect(proxiedForInfo.map((t) => t.name)).toContain("todo");
+			expect(directDefs.map((t) => t.name)).toEqual(["codemode", "todo"]);
+			expect(proxiedForInfo.map((t) => t.name)).toEqual(["read"]);
+		});
+
+		it("codemode mode: promotes model-only tools and omits codemode/deferred tools from proxied", () => {
+			const exposureTools = [
+				{ name: "read", description: "Read file", exposure: "direct" },
+				{ name: "legacy", description: "No exposure field" },
+				{ name: "secret", description: "Hidden exposure", exposure: "hidden" },
+				{ name: "codemode", description: "Run scripts", exposure: "model-only" },
+				{ name: "tool_search", description: "Search tools", exposure: "model-only" },
+				{ name: "subagent", description: "Run subagent", exposure: "model-only" },
+				{ name: "mcp__srv__tool", description: "MCP tool", exposure: "codemode" },
+				{ name: "mcp__lazy__tool", description: "Deferred MCP tool", exposure: "deferred" },
+			];
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(exposureTools, { mode: "codemode", lean: false });
+			expect(directDefs.map((t) => t.name)).toEqual(["codemode", "subagent", "tool_search"]);
+			for (const def of directDefs) {
+				expect(def._meta).toEqual({ "antigravity/alwaysLoad": true });
+			}
+			expect(proxiedForInfo.map((t) => t.name)).toEqual(["read", "legacy", "secret"]);
+		});
+
+		it("codemode mode: extras can promote codemode or deferred tools to directDefs", () => {
+			const exposureTools = [
+				{ name: "codemode", description: "Run scripts", exposure: "model-only" },
+				{ name: "mcp__srv__tool", description: "MCP tool", exposure: "codemode" },
+				{ name: "mcp__lazy__tool", description: "Deferred MCP tool", exposure: "deferred" },
+			];
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(exposureTools, {
+				mode: "codemode",
+				lean: false,
+				extras: new Set(["mcp__lazy__tool"]),
+			});
+			expect(directDefs.map((t) => t.name)).toEqual(["codemode", "mcp__lazy__tool"]);
+			expect(proxiedForInfo).toEqual([]);
+		});
+
+		it("codemode + lean: skips extras while keeping model-only tools in directDefs and full proxied list", () => {
+			const exposureTools = [
+				{ name: "read", description: "Read file", exposure: "direct" },
+				{ name: "todo", description: "Track tasks", exposure: "direct" },
+				{ name: "codemode", description: "Run scripts", exposure: "model-only" },
+				{ name: "tool_search", description: "Search tools", exposure: "model-only" },
+			];
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(exposureTools, {
+				mode: "codemode",
+				lean: true,
+				extras: new Set(["todo"]),
+			});
+			expect(directDefs.map((t) => t.name)).toEqual(["codemode", "tool_search"]);
+			expect(proxiedForInfo.map((t) => t.name)).toEqual(["read", "todo", "codemode", "tool_search"]);
+		});
+
+		it("all and mcp modes: ignore exposure when partitioning", () => {
+			const exposureTools = [
+				{ name: "read", description: "Read file", exposure: "direct" },
+				{ name: "tool_search", description: "Search tools", exposure: "model-only" },
+				{ name: "mcp__lazy__tool", description: "Deferred MCP tool", exposure: "deferred" },
+			];
+			const allSplit = bridgeCatalogSplit(exposureTools, { mode: "all", lean: false });
+			expect(allSplit.directDefs.map((t) => t.name)).toEqual(["read"]);
+			expect(allSplit.proxiedForInfo.map((t) => t.name)).toEqual(["tool_search", "mcp__lazy__tool"]);
+
+			const mcpTools = [
+				{ name: "todo", description: "Track tasks", exposure: "direct" },
+				{ name: "tool_search", description: "Search tools", exposure: "model-only" },
+				{ name: "mcp__lazy__tool", description: "Deferred MCP tool", exposure: "deferred" },
+			];
+			const mcpSplit = bridgeCatalogSplit(mcpTools, { mode: "mcp", lean: false });
+			expect(mcpSplit.directDefs).toEqual([]);
+			expect(mcpSplit.proxiedForInfo.map((t) => t.name)).toEqual(["todo", "tool_search", "mcp__lazy__tool"]);
 		});
 
 		it("lean: defaults stay direct but the pair listing serves the full authorized set", () => {
@@ -416,6 +575,21 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 			expect(directDefs.map((t) => t.name)).toEqual(["todo"]);
 			expect(proxiedForInfo).toEqual([]);
 		});
+
+		it("directDefs carry _meta['antigravity/alwaysLoad']: true in both all and codemode modes", () => {
+			const allSplit = bridgeCatalogSplit(authorized, { mode: "all", lean: false, extras });
+			expect(allSplit.directDefs.length).toBeGreaterThan(0);
+			for (const def of allSplit.directDefs) {
+				expect(def._meta).toEqual({ "antigravity/alwaysLoad": true });
+			}
+			const cmSplit = bridgeCatalogSplit(authorized, { mode: "codemode", lean: false, extras });
+			expect(cmSplit.directDefs.length).toBeGreaterThan(0);
+			for (const def of cmSplit.directDefs) {
+				expect(def._meta).toEqual({ "antigravity/alwaysLoad": true });
+			}
+			expect((bridgeToolInfoDef(allSplit.proxiedForInfo) as { _meta?: unknown })._meta).toBeUndefined();
+			expect((bridgeCallToolDef() as { _meta?: unknown })._meta).toBeUndefined();
+		});
 	});
 
 	it("pi builds without sourceInfo keep the old behavior", () => {
@@ -423,5 +597,34 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 		const legacyActive = legacy.map((tool) => tool.name);
 		expect(names(bridgedPiTools(legacy, legacyActive, "all", new Set(), "stream-json"))).toEqual(["git_commit"]);
 		expect(names(bridgedPiTools(legacy, legacyActive, "mcp", new Set(), "stream-json"))).toEqual([]);
+	});
+});
+
+it("parseBridgeCallRequest normalizes target tool aliases and reports missing keys", () => {
+	const authorized = [
+		{
+			name: "edit",
+			parameters: {
+				type: "object",
+				properties: { file_path: { type: "string" }, old: { type: "string" } },
+				required: ["file_path"],
+			},
+		},
+	];
+	expect(parseBridgeCallRequest({ name: "edit", arguments_json: '{"path":"/a","old":"x"}' }, authorized)).toEqual({
+		ok: true,
+		name: "edit",
+		args: { file_path: "/a", old: "x" },
+	});
+	const missing = parseBridgeCallRequest({ name: "edit", arguments_json: "{}" }, authorized);
+	expect(missing.ok).toBe(false);
+	if (!missing.ok) {
+		expect(missing.error).toContain("missing required argument file_path");
+		expect(missing.error).toContain("edit(file_path: string, old?: string)");
+	}
+	expect(parseBridgeCallRequest({ name: "edit", arguments_json: { path: "/a", old: "x" } }, authorized)).toEqual({
+		ok: true,
+		name: "edit",
+		args: { file_path: "/a", old: "x" },
 	});
 });

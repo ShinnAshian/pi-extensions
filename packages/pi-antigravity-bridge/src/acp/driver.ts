@@ -19,26 +19,34 @@
 //     approvals.mode allow to the same synchronous auto path
 
 import { randomUUID } from "node:crypto";
-import type { UsageEstimate } from "../config.js";
-import { AcpConnection, type AcpMcpServer, type AcpPermissionRequest } from "./connection.js";
-import { OutboundFrameBudgetError } from "./frame-pack.js";
-import type { AcpPermissionHandler } from "./connection.js";
-import { JsonRpcTimeoutError } from "./jsonrpc.js";
-import { KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "./events.js";
-import { redactText } from "../redact.js";
-import { estimateTokens, synthesizeUsage } from "./usage-estimate.js";
-import type {
-	AgyUsage,
-	DriverActivity,
-	DriverSnapshot,
-	DriverState,
-	DriverTurnRequest,
-	TurnDriver,
-	TurnHandle,
-	TurnOutcome,
-} from "../driver-types.js";
+import type { UsageEstimate } from "../config.ts";
+import { AcpConnection, type AcpMcpServer, type AcpPermissionRequest, type AcpSessionSummary } from "./connection.ts";
+import { OutboundFrameBudgetError } from "./frame-pack.ts";
+import type { AcpPermissionHandler } from "./connection.ts";
+import type { AcpElicitationHandler, AcpElicitationRequest, AcpElicitationResponse } from "./elicitation.ts";
+import { JsonRpcTimeoutError } from "./jsonrpc.ts";
+import { KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "./events.ts";
+import { redactText } from "../redact.ts";
+import { raceQueuedRun } from "../turn-queue.ts";
+import { removeStagedAgyHome } from "./home.ts";
+import { estimateTokens, synthesizeUsage } from "./usage-estimate.ts";
+import {
+	effectiveIdleTimeoutMs,
+	notificationStretchUntilMs,
+	type AgyUsage,
+	type DriverActivity,
+	type DriverSnapshot,
+	type DriverState,
+	type DriverTurnRequest,
+	type TurnDriver,
+	type TurnHandle,
+	type TurnOutcome,
+} from "../driver-types.ts";
 
 const LIFECYCLE_LIMIT = 24;
+const DEFAULT_PREEMPT_CANCEL_TIMEOUT_MS = 2_500;
+/** How long an idle stall waits for session/cancel to settle before killing agy (issue #90). */
+const STALL_CANCEL_GRACE_MS = 2_500;
 
 export interface AcpDriverOptions {
 	/** agy CLI binary. Tests may substitute node with a fake-server script. */
@@ -55,6 +63,12 @@ export interface AcpDriverOptions {
 	extraEnv?: Record<string, string>;
 	/** Bridge registration for session/new AND session/load. */
 	mcpServers?: () => AcpMcpServer[];
+	/** Extra hook groups merged into the staged home at spawn (issue #86). */
+	extraStagedHooks?: (stagedHome: string) => void;
+	/** Cumulative tools/list count served by the bridge (issue #87): the
+	 *  driver compares it against a spawn-time baseline to detect a process
+	 *  that skipped the MCP handshake (e.g. booted offline). */
+	mcpListCount?: () => number;
 	/** Gate B stopgap: how ACP turns synthesize usage while the server sends
 	 *  none. A function is resolved per turn (follows live config, like bin).
 	 *  Default "estimate". */
@@ -65,6 +79,14 @@ export interface AcpDriverOptions {
 	onPermissionRequest?: AcpPermissionHandler;
 	/** Park budget for one permission dialog (tests shrink it). */
 	permissionParkMs?: number;
+	/** Opt-in ACP form elicitation handler. Absent = capability not advertised. */
+	onElicitationRequest?: AcpElicitationHandler;
+	/** Re-evaluated per spawn; false keeps the capability off the wire. */
+	elicitationEnabled?: () => boolean;
+	/** Park budget for one elicitation form (tests shrink it). */
+	elicitationParkMs?: number;
+	/** Grace after session/cancel on an idle stall before killing agy (tests shrink it). */
+	stallCancelGraceMs?: number;
 	/** Standing policy consulted when the turn is not skipPermissions, or
 	 *  skipPermissions is overridden by gateActive: "auto" answers the first
 	 *  allow option synchronously, "deny" consults the human handler or
@@ -123,15 +145,20 @@ interface ActiveTurn {
 	promptStarted: boolean;
 	aborted: boolean;
 	abortedBy: "signal" | "timer" | null;
+	/** Idle-stall cancel in flight (issue #90): the message the turn must settle with as a retryable ERROR. */
+	stalled?: string;
 	parks: number;
 	/** Wall-clock deadline of the overall timer; null while paused. */
 	overallDeadline: number | null;
 	overallRemainingMs: number | null;
 	overallTimer?: ReturnType<typeof setTimeout>;
 	idleTimer?: ReturnType<typeof setTimeout>;
+	/** Absolute deadline until which idleTimeoutMin is stretched for a native
+	 *  `run_command` waiting on `NotificationTimeoutSeconds` (issue #64). */
+	idleStretchUntilMs?: number;
 	/** toolCallId → tool name + args + optional native diff (diff rides on
 	 *  the pending tool_call frame; updates don't repeat it). */
-	toolCalls: Map<string, { name: string; args: Record<string, unknown>; diff?: AcpEditDiff; mcpServer?: string }>;
+	toolCalls: Map<string, { name: string; args: Record<string, unknown>; diff?: AcpEditDiff; mcpServer?: string; startedAt: number }>;
 	/** Issue #18 F4: a native tool failed this turn. With an OK stop and no
 	 *  model output the caller would otherwise receive an empty final report
 	 *  (the reporter's stopReason "stop" after a failed run_command). */
@@ -152,6 +179,7 @@ export class AcpDriver implements TurnDriver {
 	#opts: AcpDriverOptions;
 	#state: DriverState = "idle";
 	#conn: AcpConnection | undefined;
+	#connElicitation: boolean | undefined;
 	#generation = 0;
 	#active: ActiveTurn | undefined;
 	#queueTail: Promise<void> = Promise.resolve();
@@ -167,6 +195,12 @@ export class AcpDriver implements TurnDriver {
 	#serverVersion: string | undefined;
 	#lastSessionId: string | undefined;
 	#agentInfo: { name?: string; title?: string } | undefined;
+	#homeTag = randomUUID().slice(0, 12);
+	#stagedHome: string | undefined;
+	/** Issue #87: first prompted turn of the current connection gets one MCP
+	 *  handshake check (spawn-time tools/list baseline). */
+	#mcpCheck: { conn: AcpConnection; baseline: number; done: boolean } | undefined;
+	#mcpRecycleSpent = false;
 
 	constructor(opts: AcpDriverOptions) {
 		this.#opts = opts;
@@ -179,7 +213,10 @@ export class AcpDriver implements TurnDriver {
 
 	get activeHandle(): TurnHandle | null {
 		const t = this.#active;
-		return t && !t.closed ? this.#makeHandle(t) : null;
+		// An idle-stall cancel in flight (issue #90) is no live turn for bridge
+		// calls or approvals: a late call must be refused, not parked into a
+		// turn that is settling as a retryable error.
+		return t && !t.closed && t.stalled === undefined ? this.#makeHandle(t) : null;
 	}
 
 	set onTurnEnd(fn: ((outcome: TurnOutcome) => void) | undefined) {
@@ -226,6 +263,28 @@ export class AcpDriver implements TurnDriver {
 		}
 	}
 
+	async #parkForElicitation(req: AcpElicitationRequest, signal?: AbortSignal): Promise<AcpElicitationResponse> {
+		const t = this.#active;
+		const parked = t !== undefined && !t.closed;
+		if (parked) {
+			t.parks += 1;
+			this.#clearIdle(t);
+			this.#pauseOverall(t);
+		}
+		try {
+			return await this.#opts.onElicitationRequest!(req, signal);
+		} finally {
+			if (parked && !t.closed && t.parks > 0) {
+				t.parks -= 1;
+				if (t.parks === 0) {
+					this.#armIdle(t);
+					this.#resumeOverall(t);
+					this.#log("unparked");
+				}
+			}
+		}
+	}
+
 	kickIdle(): void {
 		const t = this.#active;
 		if (!t || t.closed) return;
@@ -243,7 +302,7 @@ export class AcpDriver implements TurnDriver {
 		let release!: () => void;
 		const prev = this.#queueTail;
 		this.#queueTail = new Promise<void>((r) => (release = r));
-		return prev
+		const pending = prev
 			.then(() => this.#runExclusive(request))
 			.then((handle) => {
 				void handle.outcome.catch(() => {}).then(() => release());
@@ -253,6 +312,7 @@ export class AcpDriver implements TurnDriver {
 				release();
 				throw err;
 			});
+		return raceQueuedRun(pending, request.signal);
 	}
 
 	reentry(): TurnHandle | null {
@@ -303,7 +363,7 @@ export class AcpDriver implements TurnDriver {
 		// fallback (issue #25): everything after session setup must read the
 		// swapped variant.
 		let request = turn.request;
-		const conn = await this.#ensureConnection(request);
+		const conn = await this.#ensureConnection(request.cwd);
 		let reused = false;
 
 		// Session: load (resume) or create. Load failures fall back to a fresh
@@ -361,6 +421,7 @@ export class AcpDriver implements TurnDriver {
 					turn.sessionId = created.sessionId;
 					this.#stats.sessionsCreated += 1;
 				} catch (err2) {
+					this.#recycleAfterSetupFailure(conn);
 					this.#failTurn(turn, `ACP session failed: ${describe(err2)}`);
 					return;
 				}
@@ -394,6 +455,7 @@ export class AcpDriver implements TurnDriver {
 					turn.request = request;
 				}
 			} else {
+				this.#recycleAfterSetupFailure(conn);
 				this.#failTurn(turn, `ACP session failed: ${describe(err)}`);
 				return;
 			}
@@ -418,6 +480,9 @@ export class AcpDriver implements TurnDriver {
 		try {
 			await this.#sessionStep(conn, turn, reused, () => this.#applyTurnConfig(conn, turn));
 		} catch (err) {
+			// Issue #87: a process booted offline can stay permanently poisoned
+			// (MCP handshake skipped); never reuse it after a setup failure.
+			this.#recycleAfterSetupFailure(conn);
 			this.#failTurn(turn, `ACP model selection failed: ${describe(err)}`);
 			return;
 		}
@@ -475,6 +540,7 @@ export class AcpDriver implements TurnDriver {
 				finished: true,
 				aborted: mapped.aborted,
 			});
+			this.#checkMcpHandshake(conn);
 		} catch (err) {
 			if (turn.closed) return;
 			const aborted = turn.aborted;
@@ -520,6 +586,7 @@ export class AcpDriver implements TurnDriver {
 			!turn.closed &&
 			!turn.aborted &&
 			turn.abortedBy === null &&
+			turn.stalled === undefined &&
 			turn.textDeltas === 0 &&
 			turn.thoughtDeltas === 0 &&
 			turn.toolCalls.size === 0 &&
@@ -535,6 +602,8 @@ export class AcpDriver implements TurnDriver {
 			if (!retryable()) throw err;
 			this.#armIdle(turn);
 			if (onReload) await onReload();
+			// A stall cancel during onReload must not re-prompt either.
+			if (!retryable()) throw err;
 			return await step();
 		}
 	}
@@ -566,7 +635,15 @@ export class AcpDriver implements TurnDriver {
 		const turn = this.#active;
 		if (!turn || turn.closed) return;
 		if (sessionId !== null && sessionId !== turn.sessionId) return;
-		if (turn.idleTimer) turn.idleTimer.refresh();
+		// Late frames during an idle-stall cancel must not re-arm or refresh the idle timer.
+		if (turn.stalled === undefined) {
+			if (turn.idleStretchUntilMs !== undefined) {
+				if (this.#nowMs() >= turn.idleStretchUntilMs) turn.idleStretchUntilMs = undefined;
+				this.#armIdle(turn);
+			} else if (turn.idleTimer) {
+				turn.idleTimer.refresh();
+			}
+		}
 		const mapped = mapUpdate(update);
 		if (!mapped) return;
 		switch (mapped.kind) {
@@ -608,8 +685,15 @@ export class AcpDriver implements TurnDriver {
 					turn.toolBatches += 1;
 					turn.toolBatchOpen = true;
 				}
-				const entry = { name: mapped.name, args: mapped.args, diff: mapped.diff, mcpServer: mapped.mcpServer };
+				const entry = { name: mapped.name, args: mapped.args, diff: mapped.diff, mcpServer: mapped.mcpServer, startedAt: this.#nowMs() };
 				turn.toolCalls.set(mapped.toolCallId, entry);
+				if (!mapped.mcpServer) {
+					const stretchUntil = notificationStretchUntilMs(mapped.args, this.#nowMs());
+					if (stretchUntil !== undefined) {
+						turn.idleStretchUntilMs = Math.max(turn.idleStretchUntilMs ?? 0, stretchUntil);
+						this.#armIdle(turn);
+					}
+				}
 				this.#emit(turn, { type: "tool_start", name: mapped.name, args: mapped.args, mcpServer: mapped.mcpServer, toolCallId: mapped.toolCallId });
 				return;
 			}
@@ -629,11 +713,16 @@ export class AcpDriver implements TurnDriver {
 				const args = entry?.args ?? {};
 				// Native diff from the stored tool_call frame; the update's own
 				// diff (future builds) wins when present.
-				this.#emit(turn, { type: "tool_done", name, args, output: mapped.output, diff: mapped.diff ?? entry?.diff, mcpServer: mapped.mcpServer ?? entry?.mcpServer, toolCallId: mapped.toolCallId });
+				const durationSeconds = entry ? Math.max(0, (this.#nowMs() - entry.startedAt) / 1000) : undefined;
+				this.#emit(turn, { type: "tool_done", name, args, output: mapped.output, exitCode: mapped.exitCode, diff: mapped.diff ?? entry?.diff, mcpServer: mapped.mcpServer ?? entry?.mcpServer, toolCallId: mapped.toolCallId, durationSeconds });
 				return;
 			}
 			case "tool_error": {
-				const entry = turn.toolCalls.get(mapped.toolCallId);
+				let entry = turn.toolCalls.get(mapped.toolCallId);
+				if (!entry && turn.toolCalls.size === 1) {
+					entry = turn.toolCalls.values().next().value;
+					turn.toolCalls.clear();
+				}
 				turn.toolCalls.delete(mapped.toolCallId);
 				const name = entry?.name ?? "tool";
 				// Only native failures feed the silent-failure note: bridge tool
@@ -645,7 +734,8 @@ export class AcpDriver implements TurnDriver {
 					turn.sawToolError = true;
 					turn.lastToolError = { name, message: mapped.message };
 				}
-				this.#emit(turn, { type: "tool_error", name, message: mapped.message, mcpServer: mapped.mcpServer ?? entry?.mcpServer, toolCallId: mapped.toolCallId });
+				const durationSeconds = entry ? Math.max(0, (this.#nowMs() - entry.startedAt) / 1000) : undefined;
+				this.#emit(turn, { type: "tool_error", name, args: entry?.args, message: mapped.message, exitCode: mapped.exitCode, mcpServer: mapped.mcpServer ?? entry?.mcpServer, toolCallId: mapped.toolCallId, durationSeconds });
 				return;
 			}
 			case "replay_user":
@@ -662,8 +752,7 @@ export class AcpDriver implements TurnDriver {
 			return;
 		}
 		const turn = this.#active;
-		this.#conn = undefined;
-		this.#state = "dead";
+		this.#detachConn(false);
 		// Teardown exits (abort kill, shutdown, idle recycle) are deliberate:
 		// their stderr tail must never reach the UI. Only a live turn dying
 		// mid-flight is user-reportable, and it surfaces as a normal turn
@@ -692,21 +781,78 @@ export class AcpDriver implements TurnDriver {
 		this.#failTurn(turn, `Antigravity session exited unexpectedly${where}; it restarts on the next turn`);
 	}
 
-	#ensureConnection(request: DriverTurnRequest): Promise<AcpConnection> {
-		if (this.#conn?.alive) return Promise.resolve(this.#conn);
+	/** Issue #87: after a setup failure, drop the connection so the next turn
+	 *  spawns a fresh process (a process booted offline can stay poisoned:
+	 *  its MCP handshake is skipped for its whole lifetime). Never kills a
+	 *  replacement that another path already spawned. */
+	#recycleAfterSetupFailure(conn: AcpConnection): void {
+		if (this.#conn !== conn) return;
+		this.#log("setup-failed-recycle", { pid: conn.pid });
+		this.#detachConn(true)?.kill();
+	}
+
+	/** Issue #87: on the first prompted turn of a connection, compare the
+	 *  bridge's tools/list count against the spawn-time baseline. No hit means
+	 *  the engine never loaded our MCP server: log it and recycle once for the
+	 *  next turn (capped until a later connection sees a hit, so a policy that
+	 *  really disables MCP cannot cause a respawn every turn). */
+	#checkMcpHandshake(conn: AcpConnection): void {
+		const check = this.#mcpCheck;
+		if (!check || check.done || check.conn !== conn || this.#conn !== conn) return;
+		check.done = true;
+		if ((this.#opts.mcpServers?.().length ?? 0) === 0) return;
+		const now = this.#opts.mcpListCount?.() ?? 0;
+		if (now > check.baseline) {
+			this.#mcpRecycleSpent = false;
+			return;
+		}
+		this.#log("mcp-handshake-missing", { pid: conn.pid, baseline: check.baseline, count: now });
+		if (this.#mcpRecycleSpent) return;
+		this.#mcpRecycleSpent = true;
+		this.#log("setup-failed-recycle", { pid: conn.pid, reason: "mcp-handshake-missing" });
+		this.#detachConn(true)?.kill();
+	}
+
+	#detachConn(preserveHome: boolean): AcpConnection | undefined {
+		const conn = this.#conn;
+		if (preserveHome && conn) {
+			if (conn.stagedHome) this.#stagedHome = conn.stagedHome;
+			conn.keepHomeOnExit();
+		}
+		this.#conn = undefined;
+		this.#connElicitation = undefined;
+		this.#state = "dead";
+		return conn;
+	}
+
+	#ensureConnection(cwd: string): Promise<AcpConnection> {
+		const elicitationOn = this.#opts.onElicitationRequest !== undefined && (this.#opts.elicitationEnabled?.() ?? true);
+		if (this.#conn?.alive) {
+			if (this.#connElicitation === undefined || this.#connElicitation === elicitationOn) return Promise.resolve(this.#conn);
+			// The capability is fixed at initialize. A config change recycles the
+			// idle connection so the next request performs a fresh handshake.
+			this.#detachConn(true)?.kill();
+		}
 		this.#generation += 1;
 		this.#state = "starting";
 		this.#stats.spawns += 1;
 		const lean = this.#opts.leanAgent?.();
 		const binArgs = typeof this.#opts.binArgs === "function" ? this.#opts.binArgs() : this.#opts.binArgs;
-		const conn = new AcpConnection({
+		const conn: AcpConnection = new AcpConnection({
 			bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin,
 			binArgs: lean ? [...(binArgs ?? []), "--agent", lean.name] : binArgs,
-			isolateHome: this.#opts.isolateHome,
+			isolateHome: this.#opts.isolateHome
+				? {
+					stableTag: this.#homeTag,
+					keepOnExit: true,
+					shouldKeepHome: (): boolean => this.#conn !== undefined && this.#conn !== conn,
+				}
+				: false,
 			leanAgent: lean,
 			extraEnv: this.#opts.extraEnv,
-			cwd: request.cwd,
+			cwd,
 			mcpServers: this.#opts.mcpServers,
+			extraStagedHooks: this.#opts.extraStagedHooks,
 			log: (msg, data) => this.#log(msg, data),
 			// Fail-closed permissions: skipPermissions answers allow unless the
 			// approval gate is active; then (and for non-skip turns) a standing
@@ -720,15 +866,28 @@ export class AcpDriver implements TurnDriver {
 				? (req) => this.#parkForPermission(req)
 				: undefined,
 			permissionParkMs: this.#opts.permissionParkMs,
+			onElicitationRequest: elicitationOn
+				? (req, signal) => this.#parkForElicitation(req, signal)
+				: undefined,
+			elicitationParkMs: this.#opts.elicitationParkMs,
 			sessionOpTimeoutMs: this.#opts.sessionOpTimeoutMs,
 			onUpdate: (sessionId, update) => this.#onConnectionUpdate(sessionId, update),
 			onExit: (info) => this.#onConnectionExit(conn, info),
 		});
 		this.#conn = conn;
+		this.#connElicitation = elicitationOn;
+		this.#mcpCheck = this.#opts.mcpListCount
+			? { conn, baseline: this.#opts.mcpListCount(), done: false }
+			: undefined;
 		this.#log("spawn", { bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin });
-		return conn
-			.start()
-			.then(() => {
+		return conn.start().then(
+			() => {
+				if (this.#conn !== conn) {
+					conn.kill();
+					this.#log("stale-start-superseded", { pid: conn.pid });
+					throw new Error("ACP connection superseded during startup");
+				}
+				if (conn.stagedHome) this.#stagedHome = conn.stagedHome;
 				this.#serverVersion = conn.serverVersion();
 				const info = conn.agentInfo as { name?: unknown; title?: unknown } | undefined;
 				this.#agentInfo = {
@@ -737,16 +896,36 @@ export class AcpDriver implements TurnDriver {
 				};
 				this.#state = "ready";
 				return conn;
-			})
-			.catch((err) => {
+			},
+			(err: unknown) => {
 				// A server that spawned but failed the handshake (init timeout,
 				// auth hang) must not leak: it is detached, so it outlives pi.
-				this.#state = "dead";
-				this.#conn = undefined;
+				if (this.#conn !== conn) {
+					// Replaced by a newer connection or already torn down by close().
+					// Never clobber replacement state or delete a shared staged home.
+					conn.kill();
+					this.#log("stale-start-failed", { message: describe(err) });
+					throw err;
+				}
+				const failedHome = conn.stagedHome ?? this.#stagedHome;
+				if (conn.exited) {
+					conn.releaseHomeOnExit();
+					if (failedHome) {
+						removeStagedAgyHome(failedHome);
+						if (this.#stagedHome === failedHome) this.#stagedHome = undefined;
+					}
+				} else {
+					// Child is still running/exiting (even if kill() already flipped
+					// alive=false). Let its exit handler decide via shouldKeepHome so
+					// a queued replacement keeps the home while a solo failure cleans up.
+					if (conn.stagedHome) this.#stagedHome = conn.stagedHome;
+				}
+				this.#detachConn(false);
 				conn.kill();
 				this.#log("start-failed", { message: describe(err) });
 				throw err;
-			});
+			},
+		);
 	}
 
 	/** Send native cancellation, then wait for the prompt or tear down. */
@@ -835,7 +1014,7 @@ export class AcpDriver implements TurnDriver {
 	}
 
 	#idleBudgetMs(turn: ActiveTurn): number {
-		return (turn.request.inactivityMin ?? 5) * 60_000;
+		return (turn.request.inactivityMin ?? 10) * 60_000;
 	}
 
 	#nowMs(): number {
@@ -871,6 +1050,9 @@ export class AcpDriver implements TurnDriver {
 		turn.overallTimer = setTimeout(() => {
 			if (turn.closed) return;
 			turn.abortedBy = "timer";
+			// The overall deadline is a hard cap, not a retryable stall: drop any
+			// in-flight stall flag so the deadline error is the one that settles.
+			turn.stalled = undefined;
 			this.#log("timeout", { sessionId: turn.sessionId });
 			this.#conn?.abortAll("turn deadline");
 			this.#conn?.kill();
@@ -901,16 +1083,59 @@ export class AcpDriver implements TurnDriver {
 	#armIdle(turn: ActiveTurn): void {
 		if (turn.idleTimer) clearTimeout(turn.idleTimer);
 		if (turn.parks > 0) return; // parked: idle timer resumes on unpark
-		const idleMs = this.#idleBudgetMs(turn);
+		if (turn.stalled !== undefined) return; // cancel already in flight (issue #90)
+		const baseIdleMs = this.#idleBudgetMs(turn);
 		// 0 disables the stall guard (config inactivityTimeoutMin: 0).
-		if (idleMs <= 0) return;
+		if (baseIdleMs <= 0) return;
+		const idleMs = effectiveIdleTimeoutMs(baseIdleMs, turn.idleStretchUntilMs, this.#nowMs());
 		turn.idleTimer = setTimeout(() => {
-			if (turn.closed) return;
-			this.#log("stall", { sessionId: turn.sessionId });
-			this.#conn?.abortAll("idle stall");
-			this.#conn?.kill();
-			this.#failTurn(turn, `ACP stalled for ${(idleMs / 60_000) | 0}m with no output`);
+			if (turn.closed || turn.stalled !== undefined) return;
+			const message = `ACP stalled: timed out after ${Math.max(1, Math.round(idleMs / 60_000))}m with no output`;
+			this.#log("stall", {
+				sessionId: turn.sessionId,
+				idleMs,
+				textDeltas: turn.textDeltas,
+				thoughtDeltas: turn.thoughtDeltas,
+				toolCalls: turn.toolCalls.size,
+				parks: turn.parks,
+				model: turn.request.model,
+				effort: turn.request.effort,
+			});
+			const conn = this.#conn;
+			if (!conn?.alive || turn.sessionId === "" || !turn.promptStarted) {
+				this.#killAndFailStall(turn, message);
+				return;
+			}
+			// Cancel in place first: keeps the ACP process and conversation warm for
+			// Pi's retry; a hung upstream may never answer, so a grace kill follows.
+			turn.stalled = message;
+			try {
+				conn.cancel(turn.sessionId);
+			} catch (err) {
+				this.#log("stall-cancel-failed", { sessionId: turn.sessionId, message: describe(err) });
+				this.#killAndFailStall(turn, message);
+				return;
+			}
+			const graceMs = this.#opts.stallCancelGraceMs ?? STALL_CANCEL_GRACE_MS;
+			const grace = setTimeout(() => {
+				if (turn.closed) return;
+				if (turn.aborted) {
+					// The person aborted during the grace: tear down as an abort, not a stall.
+					this.#teardownAbort(turn);
+					return;
+				}
+				this.#log("stall-cancel-timeout", { sessionId: turn.sessionId, graceMs });
+				this.#killAndFailStall(turn, message);
+			}, graceMs);
+			void turn.outcome.finally(() => clearTimeout(grace));
 		}, idleMs);
+	}
+
+	/** Idle-stall fallback: tear the connection down and fail the turn with the retryable stall message. */
+	#killAndFailStall(turn: ActiveTurn, message: string): void {
+		this.#conn?.abortAll("idle stall");
+		this.#conn?.kill();
+		this.#failTurn(turn, message);
 	}
 
 	#clearIdle(turn: ActiveTurn): void {
@@ -922,6 +1147,20 @@ export class AcpDriver implements TurnDriver {
 
 	#settle(turn: ActiveTurn, outcome: TurnOutcome): void {
 		if (turn.closed) return;
+		// Idle stall (issue #90): a cancelled (or rejected/exited) turn settles as a
+		// retryable ERROR with the stall message, never as an aborted turn, unless
+		// the person aborted it during the cancel grace or the turn completed OK
+		// (end_turn won the race with the cancel; its result must not be discarded).
+		if (turn.stalled !== undefined && !turn.aborted && (outcome.aborted || outcome.status !== "OK")) {
+			// Only a cancelled stopReason proves the conversation still holds the
+			// turn (issue #91): a refusal or max_turn_requests racing the cancel
+			// grace reaches this block with aborted false and keeps its own failure.
+			const cancelled = outcome.aborted;
+			outcome.status = "ERROR";
+			outcome.error = turn.stalled;
+			outcome.aborted = false;
+			if (cancelled && turn.sawResult) outcome.deadline = "stall";
+		}
 		// Provenance for the sync settle contract, populated once here so the
 		// failTurn, connection-exit and abort paths all carry it (??= keeps any
 		// explicitly set value).
@@ -1070,10 +1309,112 @@ export class AcpDriver implements TurnDriver {
 
 	// --- TurnDriver surface ----------------------------------------------------
 
+	/** Run a non-turn connection operation in the same FIFO slot as turns so
+	 *  list/replay cannot overlap live session/update traffic. */
+	#runSerialized<T>(op: () => Promise<T>): Promise<T> {
+		let release!: () => void;
+		const prev = this.#queueTail;
+		this.#queueTail = new Promise<void>((r) => (release = r));
+		return prev.then(
+			() => op().finally(release),
+			() => op().finally(release),
+		);
+	}
+
+	/** List saved ACP sessions (session/list). Never reads local SQLite. */
+	async listSessions(cwd: string): Promise<AcpSessionSummary[]> {
+		return await this.#runSerialized(async () => {
+			if (this.#active) throw new Error("wait for the current Antigravity turn to finish");
+			const conn = await this.#ensureConnection(cwd);
+			return await conn.listSessions(cwd);
+		});
+	}
+
+	/** Replay a saved session through ACP session/load and fork it for import.
+	 *  Returns the fork id so the next turn never appends to the original. */
+	async replaySession(sessionId: string, cwd: string, onUpdate: (update: unknown) => void): Promise<string> {
+		return await this.#runSerialized(async () => {
+			if (this.#active) throw new Error("wait for the current Antigravity turn to finish");
+			const conn = await this.#ensureConnection(cwd);
+			try {
+				await conn.replaySession(sessionId, cwd, onUpdate);
+				const forked = await conn.forkSession(sessionId);
+				if (!forked) throw new Error("ACP session/fork failed for the selected session; import cancelled");
+				return forked;
+			} finally {
+				conn.dropSession(sessionId);
+			}
+		});
+	}
+
+	/** Fork a held session on the live connection without spawning one. */
+	async fork(sessionId: string, timeoutMs = 5_000): Promise<string | undefined> {
+		if (this.#active || !this.#conn?.alive || !this.#conn.holds(sessionId)) return undefined;
+		return await this.#conn.forkSession(sessionId, timeoutMs);
+	}
+
+	/** Remove this driver's staged home once no live turn needs it (quit). */
+	releaseHome(): void {
+		if (this.#conn) {
+			this.#conn.releaseHomeOnExit();
+			if (!this.#conn.stagedHome && this.#stagedHome) {
+				removeStagedAgyHome(this.#stagedHome);
+			}
+		} else if (this.#stagedHome) {
+			removeStagedAgyHome(this.#stagedHome);
+		}
+		this.#stagedHome = undefined;
+	}
+
+	/** Preempt the active turn in-place via ACP `session/cancel` so the live
+	 *  server process and its in-memory session/cache stay warm. Falls back to
+	 *  `close("recycle", cause)` if no prompt is live yet, cancel throws, or
+	 *  the server fails to settle within `cancelTimeoutMs`. */
+	async preempt(cause: string, opts: { cancelTimeoutMs?: number } = {}): Promise<void> {
+		const turn = this.#active;
+		if (!turn || turn.closed) return;
+		const conn = this.#conn;
+		if (!conn?.alive || turn.sessionId === "" || !turn.promptStarted) {
+			await this.close("recycle", cause);
+			return;
+		}
+		const cancelTimeoutMs = opts.cancelTimeoutMs ?? DEFAULT_PREEMPT_CANCEL_TIMEOUT_MS;
+		this.#log(`preempt:${cause}`, { sessionId: turn.sessionId, cancelTimeoutMs });
+		turn.aborted = true;
+		turn.abortedBy = "signal";
+		try {
+			conn.cancel(turn.sessionId);
+		} catch (err) {
+			this.#log("preempt-cancel-failed", { cause, message: describe(err) });
+			await this.close("recycle", cause);
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const outcome = await Promise.race([
+			turn.outcome,
+			new Promise<"timeout">((resolve) => {
+				timer = setTimeout(() => resolve("timeout"), cancelTimeoutMs);
+			}),
+		]);
+		if (timer) clearTimeout(timer);
+		// Re-read a concurrently closed turn before deciding to recycle.
+		const result = outcome === "timeout" && turn.closed ? await turn.outcome : outcome;
+		if (result === "timeout" || result.status !== "OK" || !result.promptTerminal) {
+			this.#log(result === "timeout" ? "preempt-cancel-timeout" : "preempt-cancel-error", {
+				cause,
+				sessionId: turn.sessionId,
+				cancelTimeoutMs,
+			});
+			await this.close("recycle", cause);
+		}
+	}
+
 	async close(reason: "recycle" | "shutdown", cause?: string): Promise<void> {
 		this.#log(`close:${reason}${cause ? `:${cause}` : ""}`);
 		const turn = this.#active;
 		if (turn && !turn.closed) {
+			// A close during the stall grace keeps its own recycle/shutdown error.
+			turn.stalled = undefined;
 			this.#settle(turn, {
 				conversationId: turn.sessionId,
 				status: "ERROR",
@@ -1084,9 +1425,11 @@ export class AcpDriver implements TurnDriver {
 			});
 		}
 		this.#conn?.abortAll(`driver ${reason}`);
-		this.#conn?.kill();
-		this.#conn = undefined;
-		this.#state = "dead";
+		if (reason === "shutdown") this.releaseHome();
+		// Preserve the deterministic staged home on recycle even if the recycled
+		// connection dies before initialize finished (when #keepStagedHome would
+		// still be false); shutdown relies on shouldKeepHome if a queued turn spawns.
+		this.#detachConn(reason !== "shutdown")?.kill();
 	}
 
 	snapshot(): DriverSnapshot {
@@ -1128,4 +1471,4 @@ function describe(err: unknown): string {
 }
 
 // re-exported for the extension's doctor (server version display)
-export type { AcpMcpServer } from "./connection.js";
+export type { AcpMcpServer } from "./connection.ts";

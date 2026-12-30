@@ -9,16 +9,22 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
+	DEDICATED_GATE_TOOLS,
 	GATE_MARKER,
 	MARKER_FIELDS,
+	createDedicatedGateTool,
 	createShadowTool,
+	dedicatedGateToolNames,
+	findToolCollisions,
+	gateToolName,
+	mapNativeToGate,
 	mapNativeToShadow,
 	stripMarkerFields,
 	withGateMarkerSchema,
 	type AnyToolDefinition,
 	type GateDecision,
-} from "../src/approval-gate.js";
-import { GATED_AGY_TOOL_SET } from "../src/approval-hook.js";
+} from "../src/approval-gate.ts";
+import { GATED_AGY_TOOL_SET } from "../src/approval-hook.ts";
 
 // pi 1.0.0: tool execute() receives ExtensionToolContext (ExtensionContext + tools/executeTool).
 // The shadow factory only forwards ctx (to the policy and the real builtin), so the stub
@@ -376,4 +382,118 @@ test("mapNativeToShadow returns null for ungated names and tolerates junk args",
 		shadow: "bash",
 		input: { command: "" },
 	});
+});
+
+test("gateToolName maps kinds for shadow and dedicated modes", () => {
+	assert.equal(gateToolName("bash", "shadow"), "bash");
+	assert.equal(gateToolName("write", "shadow"), "write");
+	assert.equal(gateToolName("edit", "shadow"), "edit");
+	assert.equal(gateToolName("bash", "dedicated"), DEDICATED_GATE_TOOLS.bash);
+	assert.equal(gateToolName("write", "dedicated"), DEDICATED_GATE_TOOLS.write);
+	assert.equal(gateToolName("edit", "dedicated"), DEDICATED_GATE_TOOLS.edit);
+});
+
+test("findToolCollisions flags non-builtin owners and accepts real builtins", () => {
+	assert.deepEqual(
+		findToolCollisions([
+			{ name: "bash", sourceInfo: { source: "builtin", path: "builtin:bash" } },
+			{ name: "write", sourceInfo: { source: "builtin", path: "builtin:write" } },
+			{ name: "edit", sourceInfo: { source: "builtin", path: "builtin:edit" } },
+			{ name: "custom_tool", sourceInfo: { source: "npm:other", path: "/x/other" } },
+		]),
+		[],
+	);
+	assert.deepEqual(
+		findToolCollisions([
+			{ name: "bash", sourceInfo: { source: "npm:pi-processes", path: "/x/pi-processes" } },
+			{ name: "write", sourceInfo: { source: "builtin", path: "builtin:write" } },
+			{ name: "edit", sourceInfo: { source: "sdk", path: "sdk:edit" } },
+		]),
+		[
+			{ name: "bash", source: "npm:pi-processes", path: "/x/pi-processes" },
+			{ name: "edit", source: "sdk", path: "sdk:edit" },
+		],
+	);
+	assert.deepEqual(findToolCollisions([{ name: "bash" }]), [
+		{ name: "bash", source: undefined, path: undefined },
+	]);
+});
+
+test("gateTools all maps native reads to agy_read and everything else to agy_tool", () => {
+	// "changes" coverage unchanged: reads stay unmapped.
+	assert.equal(mapNativeToGate("read_file", { Path: "/w/a.ts" }, "changes"), null);
+	assert.equal(mapNativeToGate("update_steps", {}, "changes"), null);
+	// Reads map with the path; extra keys are ignored so path rules still see them.
+	assert.deepEqual(mapNativeToGate("read_file", { Path: "/w/a.ts", StartLine: 3 }, "all"), {
+		kind: "read",
+		input: { path: "/w/a.ts" },
+	});
+	assert.deepEqual(mapNativeToGate("view_file", { TargetFile: " /w/b.ts " }, "all"), {
+		kind: "read",
+		input: { path: "/w/b.ts" },
+	});
+	// Unresolved read target denies (null), never parks an empty path.
+	assert.equal(mapNativeToGate("read_file", { StartLine: 1 }, "all"), null);
+	// Generic: raw args preserved, path hoisted when a path-like key exists.
+	assert.deepEqual(mapNativeToGate("update_steps", { steps: [1, 2] }, "all"), {
+		kind: "tool",
+		input: { tool: "update_steps", args: { steps: [1, 2] } },
+	});
+	assert.deepEqual(mapNativeToGate("web_search", { Query: "x", file_path: "/w/c" }, "all"), {
+		kind: "tool",
+		input: { tool: "web_search", args: { Query: "x", file_path: "/w/c" }, path: "/w/c" },
+	});
+	// Mutating tools keep their mapping under "all".
+	assert.deepEqual(mapNativeToGate("run_command", { CommandLine: "ls" }, "all"), {
+		kind: "bash",
+		input: { command: "ls" },
+	});
+});
+
+test("read/tool gate tools are dedicated-only and coverage controls the name set", () => {
+	assert.equal(gateToolName("read", "shadow"), "agy_read");
+	assert.equal(gateToolName("tool", "shadow"), "agy_tool");
+	assert.equal(gateToolName("bash", "shadow"), "bash");
+	assert.equal(gateToolName("read", "dedicated"), "agy_read");
+	assert.deepEqual(dedicatedGateToolNames("changes"), ["agy_bash", "agy_write", "agy_edit"]);
+	assert.deepEqual(dedicatedGateToolNames("all"), ["agy_bash", "agy_write", "agy_edit", "agy_read", "agy_tool"]);
+	assert.equal(DEDICATED_GATE_TOOLS.read, "agy_read");
+	assert.equal(DEDICATED_GATE_TOOLS.tool, "agy_tool");
+});
+
+test("dedicated gate tool hides declarations, keeps schema, and rejects non-marker calls", async () => {
+	const { base, log } = baseBashTool();
+	const tool = createDedicatedGateTool("bash", base, allow, { verifyTicket: verifyLive });
+	assert.equal(tool.name, "agy_bash");
+	assert.equal(tool.exposure, "model-only");
+	assert.deepEqual(tool.prepareLoadout?.({} as never), { hiddenDeclarations: ["agy_bash"] });
+	const props = (tool.parameters as { properties: Record<string, unknown> }).properties;
+	assert.ok(props.command, "command prop preserved");
+	for (const field of MARKER_FIELDS) assert.ok(props[field], `marker field ${field} present`);
+	const baseProps = (base.parameters as { properties: Record<string, unknown> }).properties;
+	assert.equal(baseProps[GATE_MARKER], undefined);
+
+	await assert.rejects(
+		tool.execute("c1", { command: "echo hi" }, undefined, undefined, ctxStub),
+		/only accepts internal bridge approval calls/,
+	);
+	assert.equal(log.length, 0, "base builtin must never execute through dedicated tool");
+
+	await assert.rejects(
+		tool.execute("c2", { ...parked({ command: "echo hi" }), __agyTicket: "forged" }, undefined, undefined, ctxStub),
+		/unrecognized or stale approval ticket/,
+	);
+	assert.equal(log.length, 0);
+
+	const allowed = await tool.execute("c3", parked({ command: "npm test" }), undefined, undefined, ctxStub);
+	assert.equal(log.length, 0);
+	const text = (allowed.content as Array<{ text?: string }>)[0]?.text ?? "";
+	assert.match(text, /Approved by approval gate: run_command/);
+
+	const denying = createDedicatedGateTool("bash", base, denyWith("blocked"), { verifyTicket: verifyLive });
+	await assert.rejects(
+		denying.execute("c4", parked({ command: "rm -rf /" }), undefined, undefined, ctxStub),
+		/blocked/,
+	);
+	assert.equal(log.length, 0);
 });

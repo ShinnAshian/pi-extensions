@@ -13,8 +13,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { normalizeAgyAgentName } from "./agents.js";
-import { writeJsonAtomic } from "./atomic-write.js";
+import { normalizeAgyAgentName } from "./agents.ts";
+import { type CodemodeNativeRules, parseCodemodeNativeRules } from "./codemode-policy.ts";
+import { writeJsonAtomic } from "./atomic-write.ts";
 
 /** pi's agent dir (env override PI_CODING_AGENT_DIR, else ~/.pi/agent); every
  *  bridge-owned path derives from it so isolated or rebranded pi homes keep
@@ -55,7 +56,7 @@ export type BridgeTools = "none" | "mcp" | "all" | "codemode";
 
 /** How ACP turns report token usage while Gate B stands (agy sends none).
  *  "estimate" (default): word-boundary regex over prompt/response/thought
- *  text (pi-token-speed's mechanism). "direct": 1 token per streamed delta.
+ *  text (1 match = 1 token). "direct": 1 token per streamed delta.
  *  "off": keep zero-usage. Real server usage (usageSeen latch) always wins. */
 export type UsageEstimate = "estimate" | "direct" | "off";
 
@@ -66,10 +67,11 @@ export type UsageEstimate = "estimate" | "direct" | "off";
  *  "shadow" mode so that extension gates agy's native tool calls with zero
  *  configuration on its side.
  *
- *  "shadow" / "dedicated": force the gate on in that shape. "off": never
- *  gate, even when a permission extension is installed. NOTE: "dedicated"
- *  currently stages the same shadow tools as "shadow" (warn-logged remap);
- *  the explicit antigravity_approve variant is planned - see docs/TODO.md. */
+ *  "shadow" / "dedicated": force the gate on in that shape. "dedicated"
+ *  registers hidden agy_bash/agy_write/agy_edit tools that never replace
+ *  pi's builtins and never execute locally (third-party extensions matching
+ *  bash/write/edit do not gate them, so approvals.mode is the sole policy).
+ *  "off": never gate, even when a permission extension is installed. */
 export type GateMode = "auto" | "shadow" | "dedicated" | "off";
 
 /** Fallback decision when no extension blocked a gated call: "ask" uses
@@ -77,9 +79,17 @@ export type GateMode = "auto" | "shadow" | "dedicated" | "off";
  *  "deny" auto-rejects. */
 export type GateAskMode = "ask" | "allow" | "deny";
 
+/** Which agy native tools the gate covers (issue #79).
+ *  "changes" (default): commands, writes, edits (GATED_AGY_TOOLS).
+ *  "all": every native tool call, including reads and unknown tools; the
+ *  bridge's own MCP tools stay excluded server-side. Opt-in: adds one round
+ *  trip per native call. */
+export type GateTools = "changes" | "all";
+
 export interface GateConfig {
 	gateMode: GateMode;
 	mode: GateAskMode;
+	gateTools: GateTools;
 }
 
 export interface AcpConfig {
@@ -105,10 +115,15 @@ export interface AcpConfig {
 	 *  over the file. Stream-json ignores this and keeps its 8k / 25KB cap. */
 	digestMaxChars: number;
 	/** Lean agent opt-in: spawn the ACP engine with a staged lean agent file
-	 *  (default components excluded) so the model's only tool is the bridge
-	 *  MCP surface. Default false; changing it requires a pi restart (the
-	 *  agent file stages at spawn). Env AGY_ACP_LEAN_AGENT wins over the file. */
+	 *  (default components excluded) so the model's tools are the bridge MCP
+	 *  surface plus native read_file (issue #89). Default false; changing it
+	 *  requires a pi restart (the agent file stages at spawn). Env
+	 *  AGY_ACP_LEAN_AGENT wins over the file. */
 	leanAgent: boolean;
+	/** Opt-in ACP form elicitation: advertise the client capability and answer
+	 *  agy's structured questions through pi dialogs. Default false. Env
+	 *  AGY_ACP_ELICITATION wins over the file. */
+	elicitation: boolean;
 }
 
 export interface AgyConfig {
@@ -194,7 +209,7 @@ export interface AgyConfig {
 	/** Which pi tools the MCP bridge exposes to agy: "none" (bridge off),
 	 *  "all" (every registered non-core-builtin tool incl. other Ask*
 	 *  delegations; pi 1.x builtin MCP/discovery tools ride the proxied pair on
-	 *  both engines, and ACP declares the seven default builtins directly;
+	 *  both engines, and ACP declares pi's core file and shell builtins (incl. powershell) directly;
 	 *  default - users expect the bridge working out of the box, and the
 	 *  "mcp" surface serves an empty catalog on installs without
 	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools, pi 1.x builtin MCP and
@@ -228,13 +243,25 @@ export interface AgyConfig {
 	 *  for reported context occupancy (agy never reports it). Calibrated
 	 *  ~1.5 against real Claude usage; 0 disables. Env AGY_CONTEXT_TOKEN_SCALE. */
 	contextTokenScale: number;
-	/** Extra pi tool names that get the long (120s) synchronous escalation
-	 *  window, in addition to delegation-shaped names (subagent_run,
-	 *  agent_spawn/agent_wait, *delegate*; issue #6). For custom tools that
-	 *  legitimately run minutes-long but must return a plain result to an
-	 *  orchestrator. Env AGY_ESCALATE_LONG_TOOLS (comma-separated) wins over
-	 *  the file. Takes effect on the next bridge call. */
+	/** Extra pi tool names that get the long synchronous escalation window
+	 *  (`escalateLongToolsMs`, default 120s), in addition to delegation-shaped
+	 *  names (subagent_run, agent_spawn/agent_wait, *delegate*; issue #6).
+	 *  Env AGY_ESCALATE_LONG_TOOLS (comma-separated) wins over the file. */
 	escalateLongTools?: string[];
+	/** Still-running `bridge_poll_result` answers before switching to the
+	 *  turn-end handoff. Default 3; 0 emits the handoff immediately on
+	 *  escalation without polling. Valid range 0..20. Env
+	 *  AGY_POLL_HANDOFF_AFTER wins over the file. */
+	pollHandoffAfter: number;
+	/** Synchronous wait window (ms) before delegation-shaped tools and
+	 *  `escalateLongTools` entries escalate to a poll/handoff. Default 120000
+	 *  (2m); valid range 5000..150000 (capped under agy's ~180s MCP HTTP
+	 *  deadline). Env AGY_ESCALATE_LONG_TOOLS_MS wins over the file. */
+	escalateLongToolsMs: number;
+	/** TTL (ms) for escalated bridge calls before the bridge times them out.
+	 *  Default 1800000 (30m); valid range 60000..14400000 (1m..4h). Env
+	 *  AGY_ESCALATED_TIMEOUT_MS wins over the file. */
+	escalatedTimeoutMs: number;
 	/** Inject a delta digest of pi-side context (compaction summaries, turns
 	 *  handled by other providers or pi's own tools) into agy prompts.
 	 *
@@ -275,12 +302,12 @@ export interface AgyConfig {
 	 *  nobody can abort and one runaway turn blocks the drivers' serialized
 	 *  turn queue. Explicit values opt into the gate: 1..1440 valid, 0
 	 *  disables, anything else (garbage, negative, >1440) falls back to the
-	 *  TTY-aware default. The inactivity stall guard (5m silence) still bounds
+	 *  TTY-aware default. The inactivity stall guard (10m silence) still bounds
 	 *  a hung server either way. Next-turn effect. Env AGY_TURN_TIMEOUT_MIN
 	 *  wins over the file. */
 	turnTimeoutMin: number;
 	/** Silence cap in minutes, both engines: no stream-json stdout / no ACP
-	 *  session/update for this long fails the turn as a stall. Default 5;
+	 *  session/update for this long fails the turn as a stall. Default 10;
 	 *  0 disables the guard. Next-turn effect.
 	 *  Env AGY_INACTIVITY_TIMEOUT_MIN wins over the file. */
 	inactivityTimeoutMin: number;
@@ -289,7 +316,37 @@ export interface AgyConfig {
 	 *  round-trip; this covers the rest. Default auto (off until a
 	 *  third-party permission extension is detected). See docs/TODO.md 2.5. */
 	approvals: GateConfig;
+	/** Routing preference for agy native file/shell tools under ACP +
+	 *  bridgeTools "codemode" (issue #86). "allow" (default): native tools
+	 *  behave as before. "deny": a session-scoped PreToolUse hook rejects the
+	 *  overlapping native tools (read_file, write_file, edit_file,
+	 *  run_command and legacy aliases) when the matching pi capability and
+	 *  codemode are active, telling the model to do the work through Pi
+	 *  codemode. It controls execution only (not tool visibility) and fails
+	 *  open on hook errors/timeouts: a routing preference, not a sandbox.
+	 *  Env AGY_CODEMODE_NATIVE_TOOLS wins over the file. */
+	codemodeNativeTools: CodemodeNativeTools;
+	/** Extra native tools the codemode routing policy denies (issue #88), as
+	 *  native tool name -> Pi tool name (denied only while that Pi tool is
+	 *  active) or true (always denied while the policy is active). Only used
+	 *  while codemodeNativeTools is "deny"; default {} (no change). */
+	codemodeNativeRules: CodemodeNativeRules;
 }
+
+/** See AgyConfig.codemodeNativeTools (issue #86). */
+export type CodemodeNativeTools = "allow" | "deny";
+
+export const DEFAULT_POLL_HANDOFF_AFTER = 3;
+export const MIN_POLL_HANDOFF_AFTER = 0;
+export const MAX_POLL_HANDOFF_AFTER = 20;
+
+export const DEFAULT_ESCALATE_LONG_TOOLS_MS = 120_000;
+export const MIN_ESCALATE_LONG_TOOLS_MS = 5_000;
+export const MAX_ESCALATE_LONG_TOOLS_MS = 150_000;
+
+export const DEFAULT_ESCALATED_TIMEOUT_MS = 1_800_000;
+export const MIN_ESCALATED_TIMEOUT_MS = 60_000;
+export const MAX_ESCALATED_TIMEOUT_MS = 14_400_000;
 
 const DEFAULTS: AgyConfig = {
 	engine: DEFAULT_ENGINE,
@@ -297,7 +354,7 @@ const DEFAULTS: AgyConfig = {
 	handoff: "digest",
 	readOnly: false,
 	skipPermissions: true,
-	defaultModel: "gemini-4-hydrogen",
+	defaultModel: "gemini-helium",
 	defaultThinking: "medium",
 	askTool: true,
 	webTools: false,
@@ -311,17 +368,23 @@ const DEFAULTS: AgyConfig = {
 	rotateOnContextCompression: true,
 	contextTokenScale: 1.5,
 	backgroundWatch: true,
+	pollHandoffAfter: DEFAULT_POLL_HANDOFF_AFTER,
+	escalateLongToolsMs: DEFAULT_ESCALATE_LONG_TOOLS_MS,
+	escalatedTimeoutMs: DEFAULT_ESCALATED_TIMEOUT_MS,
 	digest: true,
 	systemPrompt: true,
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
-	inactivityTimeoutMin: 5,
-	approvals: { gateMode: "auto", mode: "ask" },
+	inactivityTimeoutMin: 10,
+	approvals: { gateMode: "auto", mode: "ask", gateTools: "changes" },
+	codemodeNativeTools: "allow",
+	codemodeNativeRules: {},
 	acp: {
 		usageEstimate: "estimate",
 		sessionTimeoutMs: 20_000,
 		sessionRetryOnTimeout: false,
 		digestMaxChars: 24_000,
 		leanAgent: false,
+		elicitation: false,
 	},
 };
 
@@ -342,23 +405,38 @@ function parseSessionTimeoutMs(raw: unknown, fallback: number): number {
 	return n >= MIN_ACP_SESSION_TIMEOUT_MS && n <= MAX_ACP_SESSION_TIMEOUT_MS ? n : fallback;
 }
 
+function parseBoundedInt(
+	raw: unknown,
+	fallback: number,
+	min: number,
+	max: number,
+	label?: string,
+	warnings?: string[],
+): number {
+	if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return fallback;
+	let n = Number.NaN;
+	if (typeof raw === "number") {
+		n = raw;
+	} else if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (/^-?\d+$/.test(trimmed)) n = Number(trimmed);
+	}
+	if (Number.isSafeInteger(n) && n >= min && n <= max) {
+		return n;
+	}
+	if (label && warnings) {
+		warnings.push(`${label}: ${JSON.stringify(raw)} is not an integer in ${min}..${max}; using default ${fallback}`);
+	}
+	return fallback;
+}
+
 function parseAcpDigestMaxChars(
 	raw: unknown,
 	fallback: number,
 	label?: string,
 	warnings?: string[],
 ): number {
-	if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return fallback;
-	const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : Number.NaN;
-	if (Number.isSafeInteger(n) && n >= MIN_ACP_DIGEST_MAX_CHARS && n <= MAX_ACP_DIGEST_MAX_CHARS) {
-		return n;
-	}
-	if (label && warnings) {
-		warnings.push(
-			`${label}: ${JSON.stringify(raw)} is not an integer in ${MIN_ACP_DIGEST_MAX_CHARS}..${MAX_ACP_DIGEST_MAX_CHARS}; using default ${fallback}`,
-		);
-	}
-	return fallback;
+	return parseBoundedInt(raw, fallback, MIN_ACP_DIGEST_MAX_CHARS, MAX_ACP_DIGEST_MAX_CHARS, label, warnings);
 }
 
 /** Hard ceiling for a free-typed turn cap: one day, in minutes. */
@@ -646,6 +724,34 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		.filter((s) => s.length > 0)
 		.slice(0, 32);
 
+	const envPollHandoff = process.env.AGY_POLL_HANDOFF_AFTER?.trim() || undefined;
+	const pollHandoffAfter = parseBoundedInt(
+		envPollHandoff ?? file.pollHandoffAfter,
+		DEFAULTS.pollHandoffAfter,
+		MIN_POLL_HANDOFF_AFTER,
+		MAX_POLL_HANDOFF_AFTER,
+		envPollHandoff !== undefined ? "AGY_POLL_HANDOFF_AFTER" : "pollHandoffAfter",
+		parseWarnings,
+	);
+	const envEscalateLongMs = process.env.AGY_ESCALATE_LONG_TOOLS_MS?.trim() || undefined;
+	const escalateLongToolsMs = parseBoundedInt(
+		envEscalateLongMs ?? file.escalateLongToolsMs,
+		DEFAULTS.escalateLongToolsMs,
+		MIN_ESCALATE_LONG_TOOLS_MS,
+		MAX_ESCALATE_LONG_TOOLS_MS,
+		envEscalateLongMs !== undefined ? "AGY_ESCALATE_LONG_TOOLS_MS" : "escalateLongToolsMs",
+		parseWarnings,
+	);
+	const envEscalatedTimeoutMs = process.env.AGY_ESCALATED_TIMEOUT_MS?.trim() || undefined;
+	const escalatedTimeoutMs = parseBoundedInt(
+		envEscalatedTimeoutMs ?? file.escalatedTimeoutMs,
+		DEFAULTS.escalatedTimeoutMs,
+		MIN_ESCALATED_TIMEOUT_MS,
+		MAX_ESCALATED_TIMEOUT_MS,
+		envEscalatedTimeoutMs !== undefined ? "AGY_ESCALATED_TIMEOUT_MS" : "escalatedTimeoutMs",
+		parseWarnings,
+	);
+
 	const digest = process.env.AGY_DIGEST !== undefined
 		? ["1", "true", "on"].includes(process.env.AGY_DIGEST.toLowerCase())
 		: parseBoolish(file.digest, "digest", DEFAULTS.digest, parseWarnings);
@@ -677,6 +783,45 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		askRaw === "allow" || askRaw === "deny"
 			? askRaw
 			: "ask";
+	// Unknown values fall back to "changes": a typo must never silently
+	// gate every native call. A present-but-unparseable value warns so the
+	// user does not believe reads are gated when they are not.
+	const gateToolsValue = process.env.AGY_APPROVALS_GATE_TOOLS ?? file.approvals?.gateTools;
+	const gateToolsRaw = String(gateToolsValue ?? DEFAULTS.approvals.gateTools).toLowerCase();
+	let gateTools: GateTools;
+	if (gateToolsRaw === "all" || gateToolsRaw === "changes") {
+		gateTools = gateToolsRaw;
+	} else {
+		gateTools = "changes";
+		if (gateToolsValue !== undefined) {
+			parseWarnings.push(
+				`approvals.gateTools: ${JSON.stringify(gateToolsValue)} is not "changes" or "all"; using default changes`,
+			);
+		}
+	}
+
+	// Issue #86: unknown values fall back to "allow" (never silently start
+	// rejecting native tools); a present-but-unparseable value warns.
+	const codemodeNativeRawValue = process.env.AGY_CODEMODE_NATIVE_TOOLS ?? file.codemodeNativeTools;
+	const codemodeNativeRaw = String(codemodeNativeRawValue ?? DEFAULTS.codemodeNativeTools).toLowerCase();
+	let codemodeNativeTools: CodemodeNativeTools;
+	if (codemodeNativeRaw === "allow" || codemodeNativeRaw === "deny") {
+		codemodeNativeTools = codemodeNativeRaw;
+	} else {
+		codemodeNativeTools = "allow";
+		if (codemodeNativeRawValue !== undefined) {
+			parseWarnings.push(
+				`codemodeNativeTools: ${JSON.stringify(codemodeNativeRawValue)} is not "allow" or "deny"; using default allow`,
+			);
+		}
+	}
+
+	// Issue #88: extra routing rules; invalid entries are dropped with a
+	// warning and never disable the base policy.
+	const codemodeNativeRules = parseCodemodeNativeRules(file.codemodeNativeRules, (message) => parseWarnings.push(message));
+	if (Object.keys(codemodeNativeRules).length > 0 && codemodeNativeTools !== "deny") {
+		parseWarnings.push('codemodeNativeRules: ignored while codemodeNativeTools is not "deny"');
+	}
 
 	const fileAcp = (typeof file.acp === "object" && file.acp !== null ? file.acp : {}) as Partial<AcpConfig>;
 	// Unknown values fall back to "estimate" (same narrow-parse pattern as
@@ -707,7 +852,15 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 				parseWarnings.push(`AGY_ACP_LEAN_AGENT: ${JSON.stringify(envLean)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.acp.leanAgent}`);
 				return DEFAULTS.acp.leanAgent;
 			})());
-	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout, digestMaxChars, leanAgent };
+	const envElicitation = process.env.AGY_ACP_ELICITATION;
+	const elicitation =
+		envElicitation === undefined
+			? parseBoolish(fileAcp.elicitation, "acp.elicitation", DEFAULTS.acp.elicitation, parseWarnings)
+			: (parseBoolishLiteral(envElicitation) ?? (() => {
+				parseWarnings.push(`AGY_ACP_ELICITATION: ${JSON.stringify(envElicitation)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.acp.elicitation}`);
+				return DEFAULTS.acp.elicitation;
+			})());
+	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout, digestMaxChars, leanAgent, elicitation };
 
 	// Custom agent for stream-json turns (--agent). Env wins over the file
 	// (same pattern as mode). Normalized (trim/cap/control-strip); an empty
@@ -738,12 +891,17 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		rotateOnContextCompression,
 		contextTokenScale,
 		escalateLongTools,
+		pollHandoffAfter,
+		escalateLongToolsMs,
+		escalatedTimeoutMs,
 		digest,
 		systemPrompt,
 		turnTimeoutMin,
 		inactivityTimeoutMin,
 		agent,
-		approvals: { gateMode, mode: gateAskMode },
+		approvals: { gateMode, mode: gateAskMode, gateTools },
+		codemodeNativeTools,
+		codemodeNativeRules,
 		patchCleanupNotified: file.patchCleanupNotified === true,
 		streamJsonAcknowledged: file.streamJsonAcknowledged === true,
 		parseWarnings: parseWarnings.length > 0 ? parseWarnings : undefined,
@@ -801,6 +959,10 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 			patchAcp?.leanAgent
 				?? parseBoolishLiteral(fileAcp.leanAgent)
 				?? DEFAULTS.acp.leanAgent,
+		elicitation:
+			patchAcp?.elicitation
+				?? parseBoolishLiteral(fileAcp.elicitation)
+				?? DEFAULTS.acp.elicitation,
 	};
 	// The DEFAULTS 0 is a load-time placeholder (defaultTurnTimeoutMin resolves
 	// per TTY state); persisting it would flip absence into "cap disabled"
@@ -813,7 +975,13 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 		...defaultsOnDisk,
 		...file,
 		...(file.approvals !== undefined
-			? { approvals: { gateMode: fileApprovals.gateMode ?? DEFAULTS.approvals.gateMode, mode: fileApprovals.mode ?? DEFAULTS.approvals.mode } }
+			? {
+					approvals: {
+						gateMode: fileApprovals.gateMode ?? DEFAULTS.approvals.gateMode,
+						mode: fileApprovals.mode ?? DEFAULTS.approvals.mode,
+						gateTools: fileApprovals.gateTools ?? DEFAULTS.approvals.gateTools,
+					},
+				}
 			: {}),
 		...restPatch,
 		acp: mergedAcp,

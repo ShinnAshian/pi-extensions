@@ -8,8 +8,8 @@
 
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { buildImageNote, stageContentAddressedImage } from "../prompt-images.js";
-import type { StagedImageRef } from "../history-projection.js";
+import { buildImageNote, stageContentAddressedImage } from "../prompt-images.ts";
+import type { StagedImageRef } from "../history-projection.ts";
 
 export const HISTORY_URI = "urn:pi-bridge:history:v1";
 export const CONTEXT_DIGEST_URI_PREFIX = "urn:pi-bridge:context-digest";
@@ -193,6 +193,6 @@ export function packPromptFrame(
 		}
 	}
 	throw new OutboundFrameBudgetError(
-		`turn exceeds the outbound frame budget (${measured} bytes, limit ${OUTBOUND_FRAME_BUDGET_BYTES}) with every image removed; compact the session to shrink history, or shorten the prompt, then retry`,
+		`prompt is too long: turn exceeds the outbound frame budget (${measured} bytes, limit ${OUTBOUND_FRAME_BUDGET_BYTES}) with every image removed; compact the session to shrink history, or shorten the prompt, then retry`,
 	);
 }

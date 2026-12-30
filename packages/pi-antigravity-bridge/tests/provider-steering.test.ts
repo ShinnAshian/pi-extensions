@@ -35,11 +35,11 @@ import {
 	ToolRoundTrips,
 	boundaryFingerprint,
 	createStreamSimple,
-} from "../src/provider.js";
-import { SessionStore } from "../src/sessions.js";
-import { OUTBOUND_FRAME_BUDGET_BYTES, measurePromptFrame } from "../src/acp/frame-pack.js";
-import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
-import type { TurnDriver } from "../src/driver-types.js";
+} from "../src/provider.ts";
+import { SessionStore } from "../src/sessions.ts";
+import { OUTBOUND_FRAME_BUDGET_BYTES, measurePromptFrame } from "../src/acp/frame-pack.ts";
+import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.ts";
+import type { TurnDriver } from "../src/driver-types.ts";
 
 const model: Model<Api> = {
 	id: "gemini-flash",
@@ -414,7 +414,7 @@ test("steering: an oversized steered redelivery packs under the frame budget on 
 	} finally {
 		if (prevTmpdir === undefined) delete process.env.TMPDIR;
 		else process.env.TMPDIR = prevTmpdir;
-		fs.rmSync(stageRoot, { recursive: true, force: true });
+		fs.rmSync(stageRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 	}
 });
 

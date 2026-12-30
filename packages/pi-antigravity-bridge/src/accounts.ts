@@ -15,8 +15,8 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { writeJsonAtomic } from "./atomic-write.js";
-import { bridgeDir } from "./config.js";
+import { writeJsonAtomic } from "./atomic-write.ts";
+import { bridgeDir } from "./config.ts";
 
 export const KEYRING_SERVICE = "gemini";
 export const KEYRING_ACCOUNT = "antigravity";

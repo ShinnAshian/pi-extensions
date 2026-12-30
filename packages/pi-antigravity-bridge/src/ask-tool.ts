@@ -28,27 +28,28 @@ import {
 	buildTimeBudgetNotice,
 	createStopHandler,
 	createWakeSender,
+	createAgyStreamReader,
+	createKillTree,
 	MAX_TIMEOUT_MINUTES,
-	CONVERSATIONS_DIR,
 	CONV_ID_RE,
 	filterHiddenModels,
 	mergeCatalog,
-	newConversationId,
 	parseModelLine,
 	resolveAgyModel,
-	snapshotConversations,
 	summarizePrompt,
 	type ModelEntry,
 	type Mode,
 } from "@estebanforge/pi-ask-shared";
-import { extensionsDataDir, loadConfig, type AgyMode, type ThinkingTier } from "./config.js";
-import { detectPermissionGateExtensions, resolveGateMode } from "./approval-detect.js";
-import { gateHooksStaged } from "./approval-hook.js";
-import { bridgeMcpConfigDir } from "./mcp-server.js";
-import { redactText } from "./redact.js";
-import { acquireBridgeSuppression } from "./mcp-registration.js";
-import { AGY_EFFORT_ORDER, spawnAgyModelsRaw, toAgyEffort } from "./models.js";
-import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.js";
+import { extensionsDataDir, loadConfig, type AgyMode, type ThinkingTier } from "./config.ts";
+import { detectPermissionGateExtensions, resolveGateMode } from "./approval-detect.ts";
+import { gateHooksStaged } from "./approval-hook.ts";
+import { bridgeMcpConfigDir } from "./mcp-server.ts";
+import { redactText } from "./redact.ts";
+import { acquireBridgeSuppression } from "./mcp-registration.ts";
+import { agySpawnDetached } from "./agy-spawn.ts";
+import { withLoopbackNoProxy } from "./proxy-env.ts";
+import { AGY_EFFORT_ORDER, spawnAgyModelsRaw, toAgyEffort } from "./models.ts";
+import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.ts";
 
 // --- Constants -------------------------------------------------------------
 
@@ -72,15 +73,12 @@ THINKING LEVEL (params: thinking, effort - SYNONYMS for one knob):
 // Delegations legitimately run long (research, review, analysis); a short
 // default kills the run mid-task and the caller re-pays the whole prompt.
 const DEFAULT_TIMEOUT_MIN = 30;
-const GRACE_AFTER_TIMEOUT_MS = 5000;
 const STATUS_INTERVAL_MS = 1000;
 const STATUS_TAIL_CHARS = 160;
 
 // renderCall / renderResult preview limits (match pi-claude-bridge).
 const PREVIEW_MAX_CHARS = 1000;
 const PREVIEW_MAX_LINES = 6;
-const DISCOVERY_POLL_ATTEMPTS = 5;
-const DISCOVERY_POLL_MS = 100;
 
 /** Parse raw `agy models` text into tool-catalog entries: the shared line
  *  grammar + hidden-family filter + static sonnet/opus overlay. Pure: no
@@ -171,7 +169,6 @@ export function stageReviewerAgent(root: string): { name: string; dir: string } 
 	return { name, dir };
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 // --- One-shot agy run -------------------------------------------------------
 
@@ -182,8 +179,11 @@ interface AgyOutcome {
 	exitCode: number;
 	aborted: boolean;
 	timedOut: boolean;
-	/** Full stdout, trimmed. Empty means the headless auto-deny failure mode. */
+	/** Full answer text (result.response or accumulated deltas), trimmed. */
 	answerText: string;
+	/** result.status from the stream (e.g. SUCCESS, ERROR); undefined when no result event arrived. */
+	resultStatus?: string;
+	resultError?: string;
 }
 
 /** Tool-result shape the execute path returns; keeps the background helper's literals narrow. */
@@ -206,10 +206,9 @@ async function runAgyProcess(o: {
 	cwd: string;
 	timeoutMin: number;
 	startAt: number;
-	/** Mutated in place: conversationId discovery, stderr, outcome fields. */
+	/** Mutated in place: conversationId (from agy's stream), stderr, outcome fields. */
 	details: AgyDetails;
 	isContinuation: boolean;
-	snapshot: ReturnType<typeof snapshotConversations> | null;
 	background: boolean;
 	/** Blocking passes pi's per-run signal; background passes none on purpose: a later Esc must not kill a detached run. */
 	signal?: AbortSignal;
@@ -228,84 +227,43 @@ async function runAgyProcess(o: {
 		bridgeReleased = true;
 		restoreBridge();
 	};
-	let out = "";
-	// Local: o.snapshot narrowing does not survive into the bind-poll closure.
-	const snapshot = o.snapshot;
+	const reader = createAgyStreamReader();
 	const statusInterval = o.onPartial
 		? setInterval(() => {
 				const elapsed = Math.floor((Date.now() - o.startAt) / 1000);
-				const tail = out.slice(-STATUS_TAIL_CHARS);
+				const tail = reader.state.partialText.slice(-STATUS_TAIL_CHARS);
 				const text = tail ? `(running ${elapsed}s)\n…${tail}` : `(running ${elapsed}s)`;
 				o.onPartial!(text);
 			}, STATUS_INTERVAL_MS)
 		: null;
 
 	try {
-		// Bind the conversation id DURING the run (agy is alive then) so the
-		// pid-based /proc FD resolver can disambiguate when a concurrent agy
-		// also drops a new .db. Awaited after the run; the post-exit loop
-		// below is the fallback for runs that exit before the poll binds.
-		let bindDuringRun: Promise<void> = Promise.resolve();
 		const outcome = await new Promise<{ exitCode: number; aborted: boolean; timedOut: boolean }>((resolveP, rejectP) => {
 			const proc = spawn(o.binary, o.args, {
 				cwd: o.cwd,
 				stdio: ["ignore", "pipe", "pipe"],
 				shell: false,
-				detached: true,
+				detached: agySpawnDetached,
 				// win32: prevent conhost flash in console-less hosts (issue #42, @JsonSong89).
 				windowsHide: true,
+				env: withLoopbackNoProxy(process.env),
 			});
 			proc.stdout?.setEncoding("utf8");
 			proc.stderr?.setEncoding("utf8");
-			// Valve: a runaway child must not grow these without bound over a
-			// detached run's lifetime (timeouts can reach days).
+			// NDJSON stream (issue #85): agy reports its own conversation id and
+			// the full answer, so no raw stdout valve and no .db guessing.
 			proc.stdout?.on("data", (d: string) => {
-				if (out.length < 1_000_000) out += d;
+				reader.push(d);
 			});
 			proc.stderr?.on("data", (d: string) => {
 				if (o.details.stderr.length < 65_536) o.details.stderr += d;
 			});
 
-			if (!o.isContinuation && snapshot && proc.pid) {
-				bindDuringRun = (async () => {
-					for (let attempt = 0; attempt < DISCOVERY_POLL_ATTEMPTS; attempt++) {
-						if (o.details.conversationId) return;
-						if (proc.exitCode !== null) return; // agy gone: scan useless now
-						const found = newConversationId(CONVERSATIONS_DIR, snapshot, {
-							pid: proc.pid,
-						});
-						if (found) {
-							o.details.conversationId = found;
-							return;
-						}
-						await sleep(DISCOVERY_POLL_MS);
-					}
-				})().catch(() => {
-					/* best-effort: a bind error must never fail an otherwise-OK turn */
-				});
-			}
-
-			let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
 			let watchdog: ReturnType<typeof setTimeout> | undefined;
 			let settled = false;
 			let timedOut = false;
-
-			const killTree = () => {
-				try {
-					if (proc.pid) process.kill(-proc.pid, "SIGTERM");
-				} catch {
-					/* process group already gone */
-				}
-				if (!sigkillTimer) {
-					sigkillTimer = setTimeout(() => {
-						try {
-							if (proc.pid) process.kill(-proc.pid, "SIGKILL");
-						} catch {
-							/* give up */
-						}
-					}, GRACE_AFTER_TIMEOUT_MS);
-				}
-			};
+			const killHandle = createKillTree(proc);
+			const killTree = () => killHandle.kill();
 
 			// Hand the tree-kill switch to the background registry before the
 			// watchdog arms, so /agy-stop can land the moment the run exists.
@@ -313,7 +271,7 @@ async function runAgyProcess(o: {
 
 			const cleanup = () => {
 				if (watchdog) clearTimeout(watchdog);
-				if (sigkillTimer) clearTimeout(sigkillTimer);
+				killHandle.dispose();
 				if (o.signal) o.signal.removeEventListener("abort", onAbort);
 				releaseBridge();
 				o.onClose?.();
@@ -347,10 +305,14 @@ async function runAgyProcess(o: {
 			proc.on("close", finish);
 		});
 
-		// Let the during-run bind poll finish (it bails immediately once agy
-		// has exited, so this rarely blocks).
-		await bindDuringRun;
-
+		reader.end();
+		// Fresh runs take the id agy reported in its stream; a continuation
+		// keeps the id it was given (agy echoes it, never a new one).
+		if (!o.isContinuation && reader.state.conversationId) {
+			o.details.conversationId = reader.state.conversationId;
+		}
+		const answerText = (reader.state.answerText || reader.state.partialText).trim();
+		const resultFailed = reader.state.resultStatus !== undefined && reader.state.resultStatus !== "SUCCESS";
 		o.details.exitCode = outcome.exitCode;
 		o.details.aborted = outcome.aborted;
 		o.details.timedOut = outcome.timedOut;
@@ -360,22 +322,25 @@ async function runAgyProcess(o: {
 		o.details.durationMs = Date.now() - o.startAt;
 		o.log?.(
 			"ask-end",
-			{ exitCode: outcome.exitCode, aborted: outcome.aborted, timedOut: outcome.timedOut, empty: !out.trim(), background: o.background, durationMs: o.details.durationMs, conversationId: o.details.conversationId },
-			outcome.exitCode !== 0 || outcome.aborted || outcome.timedOut || !out.trim() ? "warn" : "info",
+			{
+				exitCode: outcome.exitCode,
+				aborted: outcome.aborted,
+				timedOut: outcome.timedOut,
+				empty: !answerText,
+				background: o.background,
+				durationMs: o.details.durationMs,
+				conversationId: o.details.conversationId,
+				resultStatus: reader.state.resultStatus,
+			},
+			outcome.exitCode !== 0 || outcome.aborted || outcome.timedOut || !answerText || resultFailed ? "warn" : "info",
 		);
 
-		if (!o.isContinuation && !o.details.conversationId && snapshot) {
-			for (let attempt = 0; attempt < DISCOVERY_POLL_ATTEMPTS; attempt++) {
-				const found = newConversationId(CONVERSATIONS_DIR, snapshot);
-				if (found) {
-					o.details.conversationId = found;
-					break;
-				}
-				await sleep(DISCOVERY_POLL_MS);
-			}
-		}
-
-		return { ...outcome, answerText: out.trim() };
+		return {
+			...outcome,
+			answerText,
+			...(reader.state.resultStatus !== undefined ? { resultStatus: reader.state.resultStatus } : {}),
+			...(reader.state.resultError !== undefined ? { resultError: reader.state.resultError } : {}),
+		};
 	} finally {
 		if (statusInterval) clearInterval(statusInterval);
 		// Belt and braces: cleanup() already releases on close/error; this
@@ -407,6 +372,14 @@ function shapeFinalText(details: AgyDetails, outcome: AgyOutcome, timeoutMin: nu
 		const note = stderr
 			? `agy exited with status ${outcome.exitCode}: ${stderr}`
 			: `agy exited with status ${outcome.exitCode}`;
+		return text ? `${text}\n\n[${note}]` : note;
+	}
+
+	// A non-success result.status is a failure even when the process exits 0
+	// (issue #85: the stream reports errors the exit code does not).
+	if (outcome.resultStatus !== undefined && outcome.resultStatus !== "SUCCESS") {
+		const reason = outcome.resultError ? `: ${outcome.resultError}` : "";
+		const note = `agy reported ${outcome.resultStatus}${reason}`;
 		return text ? `${text}\n\n[${note}]` : note;
 	}
 
@@ -446,6 +419,9 @@ export async function registerAskAntigravityTool(
 	 *  prompt text. Level matches DailyLogger: debug is the AGY_DEBUG-only
 	 *  verbose tier; info/warn/error always land. */
 	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void,
+	getGateUnavailable?: () => string | undefined,
+	/** Tool coverage latched at gate staging; defaults to live config. */
+	getGateTools?: () => "changes" | "all",
 ): Promise<void> {
 	// Orphan sweep for the plan-mode reviewer agents (SIGKILL can skip the
 	// run's finally): same pid-marker doctrine as the web delegates.
@@ -525,7 +501,6 @@ export async function registerAskAntigravityTool(
 		reviewerAgent: { name: string; dir: string } | null;
 		modelLabel: string;
 		isContinuation: boolean;
-		snapshot: ReturnType<typeof snapshotConversations> | null;
 		conversationId?: string;
 	}): AskToolResult => {
 		const cleanupStaging = () => {
@@ -588,7 +563,6 @@ export async function registerAskAntigravityTool(
 			startAt: o.startAt,
 			details: o.details,
 			isContinuation: o.isContinuation,
-			snapshot: o.snapshot,
 			background: true,
 			registerKill: (kill) => {
 				kills.set(runId, kill);
@@ -601,7 +575,8 @@ export async function registerAskAntigravityTool(
 				const finalText = shapeFinalText(o.details, outcome, o.timeoutMin);
 				const elapsedS = Math.round((Date.now() - o.startAt) / 1000);
 				const handle = o.details.conversationId ? `conversationId=${o.details.conversationId}` : undefined;
-				const failed = outcome.timedOut || outcome.exitCode !== 0 || !outcome.answerText;
+				const resultFailed = outcome.resultStatus !== undefined && outcome.resultStatus !== "SUCCESS";
+				const failed = outcome.timedOut || outcome.exitCode !== 0 || !outcome.answerText || resultFailed;
 				// The settle latch makes /agy-stop and shutdown win races
 				// against this handler: a false return means their wake went out.
 				const settled = registry.settle(runId, {
@@ -612,9 +587,11 @@ export async function registerAskAntigravityTool(
 						? `timeout after ${o.timeoutMin}m`
 						: outcome.exitCode !== 0
 							? `exit status ${outcome.exitCode}`
-							: !outcome.answerText
-								? "agy exited cleanly but produced no output"
-								: undefined,
+							: resultFailed
+								? `agy reported ${outcome.resultStatus}${outcome.resultError ? `: ${outcome.resultError}` : ""}`
+								: !outcome.answerText
+									? "agy exited cleanly but produced no output"
+									: undefined,
 				});
 				if (!settled) return;
 				if (outcome.timedOut) {
@@ -626,6 +603,15 @@ export async function registerAskAntigravityTool(
 					// stderr can carry auth material; the reason is chat-visible.
 					const reason = redactText(o.details.stderr.trim()).slice(0, 400) || `exit status ${outcome.exitCode}`;
 					sendWake({ toolLabel: "agy", runId, ok: false, elapsedS, error: reason, handle });
+				} else if (resultFailed) {
+					sendWake({
+						toolLabel: "agy",
+						runId,
+						ok: false,
+						elapsedS,
+						error: `agy reported ${outcome.resultStatus}${outcome.resultError ? `: ${outcome.resultError}` : ""}`,
+						handle,
+					});
 				} else if (!outcome.answerText) {
 					sendWake({ toolLabel: "agy", runId, ok: false, elapsedS, error: "agy exited cleanly but produced no output (headless auto-deny?)", handle });
 				} else {
@@ -674,7 +660,7 @@ export async function registerAskAntigravityTool(
 			model: Type.Optional(
 				Type.String({
 					description:
-						"Model alias or exact id. Omit for the configured default (gemini-4-hydrogen, fast all-rounder). Gemini 4 lines: 'gemini-4-hydrogen' (default), 'gemini-4-neon' (more capable), 'gemini-4-carbon' (most capable). Tier via suffix: 'gemini-4-carbon-high'. Legacy 'flash'/'pro' resolve to the deprecated 3.x era.",
+						"Model alias or exact id. Omit for the configured default (gemini-helium, fast all-rounder). Gemini lines: 'gemini-helium' (default), 'gemini-4-hydrogen' (previous line), 'gemini-4-neon' (more capable), 'gemini-4-carbon' (most capable). Tier via suffix: 'gemini-helium-xhigh'. Legacy 'flash'/'pro' resolve to the deprecated 3.x era.",
 				}),
 			),
 			thinking: Type.Optional(
@@ -833,12 +819,30 @@ export async function registerAskAntigravityTool(
 			// Provider-parity gate wiring: the delegated spawn must ride the staged gate (driver.ts adds it to every turn) or AskAntigravity is an ungated spawn path around it; gateHooksStaged implies a live listener (a failed listener never stages).
 			const gateWanted =
 				resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off";
-			if (gateWanted && !gateHooksStaged()) {
+			const gateProblem = getGateUnavailable?.();
+			if (gateWanted && (gateProblem || !gateHooksStaged())) {
+				const detail = gateProblem
+					? `${gateProblem}. Check /agy doctor; if the problem persists, set approvals.gateMode to off.`
+					: "Restart pi and check /agy doctor; if the problem persists, set approvals.gateMode to off.";
 				return {
 					content: [
 						{
 							type: "text",
-							text: "Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. Restart pi and check /agy doctor; if the problem persists, set approvals.gateMode to off.",
+							text: `Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. ${detail}`,
+						},
+					],
+					details: emptyDetails(),
+				};
+			}
+			// gateTools "all" parks every native call, including reads; a consult
+			// without a streaming antigravity turn has no approval surface, so it
+			// would fail on its first tool. Refuse instead of degrading.
+			if (gateWanted && (getGateTools?.() ?? config.approvals.gateTools) === "all") {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: approvals.gateTools is \"all\", so a delegated run's every native tool call must reach a pi-side approval, which AskAntigravity cannot provide. Set approvals.gateTools to \"changes\" (or /agy settings: Check every tool call off) or run the work in an antigravity turn.",
 						},
 					],
 					details: emptyDetails(),
@@ -910,8 +914,6 @@ export async function registerAskAntigravityTool(
 			const rawConvId = params.conversationId;
 			const isContinuation =
 				typeof rawConvId === "string" && rawConvId.length > 0 && CONV_ID_RE.test(rawConvId);
-			const snapshot = isContinuation ? null : snapshotConversations(CONVERSATIONS_DIR);
-
 			const mode: AgyMode =
 				(params.mode as AgyMode | undefined) ?? (config.mode === "plan" ? "plan" : "accept-edits");
 			// Plan runs stage a restricted reviewer agent: its tools list has NO
@@ -989,6 +991,7 @@ export async function registerAskAntigravityTool(
 				],
 				extraArgs: extraArgs(),
 				prompt: effectivePrompt,
+				outputFormat: "stream-json",
 			});
 
 			const details: AgyDetails = {
@@ -1048,7 +1051,6 @@ export async function registerAskAntigravityTool(
 					reviewerAgent,
 					modelLabel: resolved.model ?? requestedModel,
 					isContinuation,
-					snapshot,
 					conversationId: isContinuation ? (rawConvId as string) : undefined,
 				});
 			}
@@ -1082,7 +1084,6 @@ export async function registerAskAntigravityTool(
 					startAt: start,
 					details,
 					isContinuation,
-					snapshot,
 					background: false,
 					signal,
 					onPartial: onUpdate

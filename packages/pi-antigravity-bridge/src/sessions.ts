@@ -10,8 +10,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { bridgeDir } from "./config.js";
-import { narrowSessionSync, type SessionSyncState } from "./history-sync.js";
+import { bridgeDir } from "./config.ts";
+import { narrowSessionSync, type SessionSyncState } from "./history-sync.ts";
 
 function defaultStorePath(): string {
 	return path.join(bridgeDir(), "sessions.json");
@@ -49,6 +49,34 @@ export interface AgySession {
 	 *  watermark fields accompany it (the sync persist contract), so a
 	 *  later flip back to digest re-offers the backlog once, safely. */
 	sync?: SessionSyncState;
+}
+
+export interface ForkGuardInput {
+	compactionPending?: boolean;
+	roundTripBusy?: boolean;
+}
+
+/** True when a parent binding is clean enough to clone via ACP `session/fork`
+ *  (no unsettled sync journal, pending compaction rotation, or busy round-trip). */
+export function canForkSession(
+	parent: AgySession | null | undefined,
+	guards: ForkGuardInput = {},
+): parent is AgySession {
+	if (!parent) return false;
+	if (parent.sync?.inFlight || parent.sync?.invalidReason) return false;
+	if (guards.compactionPending || guards.roundTripBusy) return false;
+	return true;
+}
+
+/** Build the cloned binding for a tip `/clone` via ACP `session/fork`, or
+ *  return null when the parent carries unsettled state. */
+export function planForkRecord(
+	parent: AgySession | null | undefined,
+	forkedConversationId: string,
+	guards: ForkGuardInput = {},
+): AgySession | null {
+	if (!forkedConversationId || !canForkSession(parent, guards)) return null;
+	return { ...parent, conversationId: forkedConversationId };
 }
 
 type StoreMap = Record<string, AgySession>;

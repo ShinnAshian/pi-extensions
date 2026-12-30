@@ -8,7 +8,7 @@ import {
 	relativeResetLabel,
 	type AgyQuotaReport,
 	type QuotaModalTheme,
-} from "../src/usage.js";
+} from "../src/usage.ts";
 
 const mockTheme: QuotaModalTheme = {
 	fg: (color, text) => `[${color}:${text}]`,

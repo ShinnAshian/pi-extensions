@@ -30,8 +30,15 @@ import {
 	LATEST_PROTOCOL_VERSION,
 	SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/sdk/types.js";
-import { GATED_AGY_TOOL_SET } from "./approval-hook.js";
-import { bridgeDir } from "./config.js";
+import { GATED_AGY_TOOL_SET, isBridgeOwnMcpCall } from "./approval-hook.ts";
+import { routingDenyReason, type CodemodePolicyState } from "./codemode-policy.ts";
+import type { McpToolDef } from "./bridge-catalog.ts";
+import { bridgeDir } from "./config.ts";
+import {
+	inspectToolArguments,
+	missingArgumentsError,
+	normalizeToolArguments,
+} from "./tool-args.ts";
 
 /** Tools we do NOT expose to agy: it would just error (the provider is already
  *  antigravity, so the tool's own guard refuses; advertising it is noise). */
@@ -49,7 +56,9 @@ const MAX_BODY_BYTES = 1_000_000;
 /** stdin JSON of a PreToolUse hook, forwarded verbatim by the bundled poll
  *  script. Only toolCall is load-bearing here. */
 export interface ApprovalPayload {
-	toolCall: { name: string; args: Record<string, unknown> };
+	/** id: agy's per-call id; duplicate hook fires carry the same id and share
+	 *  one park (issue #79). */
+	toolCall: { name: string; args: Record<string, unknown>; id?: string };
 	stepIdx?: number;
 	conversationId?: string;
 	[key: string]: unknown;
@@ -82,10 +91,13 @@ export interface McpServerHandle {
 	token: string;
 	/** Approval-gate park controls (docs/TODO.md 2.5). */
 	approvals: ApprovalParkApi;
+	/** How many tools/list requests this surface has served (issue #87: proof
+	 *  that the engine actually loaded our MCP server). */
+	toolsListed: () => number;
 	/** Serve another bridge surface on this listener behind its own token.
 	 *  Requests carrying that token reach `deps`; requests carrying `token`
 	 *  keep reaching the deps passed to startMcpServer. remove() revokes it. */
-	addRoute: (deps: McpBridgeDeps) => { token: string; remove: () => void };
+	addRoute: (deps: McpBridgeDeps) => { token: string; remove: () => void; toolsListed: () => number };
 	close: () => Promise<void>;
 }
 
@@ -103,13 +115,13 @@ export interface McpStartResult {
  *  toolResult on the next stream call. Fail-closed: the provider enforces a
  *  480s timeout and rejects when no agy turn is active. */
 export interface McpBridgeDeps {
-	listTools(): Array<{ name: string; description: string; inputSchema: object }>;
+	listTools(): McpToolDef[];
 	onToolCall(
 		callId: string,
 		name: string,
 		args: Record<string, unknown>,
 		signal: AbortSignal,
-	): Promise<import("./provider.js").BridgeCallResultShape>;
+	): Promise<import("./provider.ts").BridgeCallResultShape>;
 	/** Approval gate: called once per parked POST /approval, right after the
 	 *  early-ack. The provider interrupts the pi-side view of the agy turn and
 	 *  emits the shadow toolUse; the decision returns via approvals.resolve.
@@ -290,6 +302,15 @@ export async function startMcpServer(
 		log?: (s: string, d?: unknown) => void;
 		/** Test override for the per-park timeout (deny, fail closed). */
 		approvalTimeoutMs?: number;
+		/** Active tool coverage (approvals.gateTools). Read per request so a
+		 *  config change applies on the next hook without a listener restart. */
+		approvalGateTools?: () => "changes" | "all";
+		/** Codemode native-tool routing policy latched for the session (issue
+		 *  #86). Covered tools are denied before any park. */
+		codemodeNativePolicy?: () => CodemodePolicyState | null;
+		/** How long a settled park keeps answering polls so duplicate hook
+		 *  fires (same toolCall.id) share the decision. Default 30s. */
+		approvalTerminalTtlMs?: number;
 		/** Write the add-dir `.agents/mcp_config.json` carrying `token` (default
 		 *  true). The shared realm listener sets this false so each session
 		 *  reaches it on its own route token. */
@@ -298,8 +319,13 @@ export async function startMcpServer(
 ): Promise<McpStartResult> {
 	const log = opts.log ?? (() => {});
 	const approvalTimeoutMs = opts.approvalTimeoutMs ?? APPROVAL_PARK_TIMEOUT_MS;
+	const approvalTerminalTtlMs = opts.approvalTerminalTtlMs ?? 30_000;
 
+	// Per-surface tools/list count (issue #87): the driver verifies the
+	// engine really loaded this MCP server on a fresh connection.
+	const listCounts = new WeakMap<McpBridgeDeps, number>();
 	const listHandler = async (surface: McpBridgeDeps) => {
+		listCounts.set(surface, (listCounts.get(surface) ?? 0) + 1);
 		const tools = surface.listTools();
 		log("list-tools", { count: tools.length });
 		return { tools };
@@ -319,13 +345,25 @@ export async function startMcpServer(
 		if (meta && meta.progressToken !== undefined) {
 			log("progress-token", { name, token: String(meta.progressToken) });
 		}
+		const rawArgs = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
+		const schema = surface.listTools().find((tool) => tool.name === name)?.inputSchema;
+		const normalized = normalizeToolArguments(schema, rawArgs);
+		const { missing } = inspectToolArguments(schema, normalized.arguments);
+		if (missing.length > 0) {
+			const msg = missingArgumentsError(name, schema, missing);
+			log("call-tool-missing-args", { name, missing });
+			return { content: [{ type: "text", text: `Error: ${msg}` }], isError: true };
+		}
+		if (normalized.renamed.length > 0) {
+			log("call-tool-renamed-args", { name, renamed: normalized.renamed });
+		}
 		const callId = crypto.randomUUID();
 		log("call-tool", { name, callId });
 		try {
 			const r = await surface.onToolCall(
 				callId,
 				name,
-				(args && typeof args === "object" ? args : {}) as Record<string, unknown>,
+				normalized.arguments,
 				signal ?? new AbortController().signal,
 			);
 			const content =
@@ -356,18 +394,33 @@ export async function startMcpServer(
 	sweepStaleBridgeDirs();
 
 	// --- approval park (docs/TODO.md 2.5) ------------------------------------
-	// Ticket -> parked approval. A settled ticket STAYS in the map until its
-	// terminal decision is delivered to a poll, so the hook never 404s on the
-	// answer; an unknown/expired ticket 404s and the hook fails closed.
+	// Ticket -> parked approval. A settled ticket keeps answering polls with
+	// its terminal decision for a short TTL (duplicate hook fires for the same
+	// call share one park), then is dropped; an unknown/expired ticket 404s and
+	// the hook fails closed.
 	const parks = new Map<
 		string,
-		{ name: string; since: number; timer: NodeJS.Timeout; terminal?: ApprovalDecision }
+		{
+			name: string;
+			since: number;
+			timer: NodeJS.Timeout;
+			callId?: string;
+			terminal?: ApprovalDecision;
+			terminalTimer?: NodeJS.Timeout;
+		}
 	>();
+	// agy toolCall.id -> ticket, so a duplicate hook fire joins the live park.
+	const callTickets = new Map<string, string>();
 	const settlePark = (ticket: string, decision: ApprovalDecision): boolean => {
 		const p = parks.get(ticket);
 		if (!p || p.terminal) return false;
 		p.terminal = decision;
 		clearTimeout(p.timer);
+		p.terminalTimer = setTimeout(() => {
+			parks.delete(ticket);
+			if (p.callId && callTickets.get(p.callId) === ticket) callTickets.delete(p.callId);
+		}, approvalTerminalTtlMs);
+		p.terminalTimer.unref?.();
 		return true;
 	};
 	const approvalsApi: ApprovalParkApi = {
@@ -437,16 +490,47 @@ export async function startMcpServer(
 				res.writeHead(400, { "content-type": "application/json" }).end('{"error":"invalid payload"}');
 				return;
 			}
-			// Defense in depth: the hooks matcher should never let an ungated
-			// tool through; deny directly instead of parking.
-			if (!GATED_AGY_TOOL_SET.has(payload.toolCall.name)) {
-				log("approval-ungated", { name: payload.toolCall.name });
-				denyDirect(res, `tool ${payload.toolCall.name} is not in the approval matcher set`);
+			// Issue #86: when the codemode routing policy is active, covered native
+			// tools are denied before any park (hook order can no longer cause an
+			// approval dialog for a call the policy rejects).
+			const routingState = opts.codemodeNativePolicy?.();
+			if (routingState) {
+				const routingReason = routingDenyReason(payload.toolCall.name, payload.toolCall.args, { artifactDirectoryPath: payload.artifactDirectoryPath, cwd: payload.cwd }, routingState);
+				if (routingReason) {
+					log("codemode-policy-deny", { name: payload.toolCall.name });
+					denyDirect(res, routingReason);
+					return;
+				}
+			}
+			const gateTools = opts.approvalGateTools?.() ?? "changes";
+			// Defense in depth: in "changes" coverage the hooks matcher should
+			// never let an ungated tool through, so deny directly. In "all"
+			// coverage every native tool parks except the bridge's own MCP
+			// tools, which already run in pi's loop (issue #79).
+			if (gateTools === "changes") {
+				if (!GATED_AGY_TOOL_SET.has(payload.toolCall.name)) {
+					log("approval-ungated", { name: payload.toolCall.name });
+					denyDirect(res, `tool ${payload.toolCall.name} is not in the approval matcher set`);
+					return;
+				}
+			} else if (isBridgeOwnMcpCall(payload.toolCall.name, payload.toolCall.args)) {
+				log("approval-bridge-mcp", { name: payload.toolCall.name });
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(decisionBody({ allow: true }));
 				return;
 			}
 			if (typeof surface.onApproval !== "function") {
 				log("approval-unwired", { name: payload.toolCall.name });
 				denyDirect(res, "approval gate is not wired; denying");
+				return;
+			}
+			// Duplicate hook fires for one agy call share its park (issue #79).
+			const callId = typeof payload.toolCall.id === "string" && payload.toolCall.id.length > 0 ? payload.toolCall.id : "";
+			const existing = callId ? callTickets.get(callId) : undefined;
+			if (existing && parks.has(existing)) {
+				log("approval-dedupe", { ticket: existing, name: payload.toolCall.name });
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ticket: existing }));
 				return;
 			}
 			const ticket = crypto.randomUUID();
@@ -458,7 +542,8 @@ export async function startMcpServer(
 				log("approval-timeout", { ticket, name: payload.toolCall.name });
 			}, approvalTimeoutMs);
 			timer.unref();
-			parks.set(ticket, { name: payload.toolCall.name, since: Date.now(), timer });
+			parks.set(ticket, { name: payload.toolCall.name, since: Date.now(), timer, ...(callId ? { callId } : {}) });
+			if (callId) callTickets.set(callId, ticket);
 			log("approval-parked", { ticket, name: payload.toolCall.name });
 			try {
 				surface.onApproval(ticket, payload);
@@ -475,12 +560,12 @@ export async function startMcpServer(
 			const ticket = decodeURIComponent(route.slice("/approval/".length));
 			const p = parks.get(ticket);
 			if (!p) {
-				// Unknown or already delivered: the hook fails closed on a 404.
+				// Unknown or expired: the hook fails closed on a 404.
 				res.writeHead(404, { "content-type": "application/json" }).end('{"error":"unknown ticket"}');
 				return;
 			}
 			if (p.terminal) {
-				parks.delete(ticket); // delivered; a repeat poll 404s (fail closed)
+				// Kept until the terminal TTL: duplicate hook pollers share it.
 				log("approval-delivered", { ticket, name: p.name });
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(decisionBody(p.terminal));
@@ -621,10 +706,15 @@ export async function startMcpServer(
 					port,
 					token,
 					approvals: approvalsApi,
+					toolsListed: () => listCounts.get(deps) ?? 0,
 					addRoute: (routeDeps) => {
 						const routeToken = crypto.randomBytes(24).toString("hex");
 						routes.set(routeToken, routeDeps);
-						return { token: routeToken, remove: () => void routes.delete(routeToken) };
+						return {
+							token: routeToken,
+							remove: () => void routes.delete(routeToken),
+							toolsListed: () => listCounts.get(routeDeps) ?? 0,
+						};
 					},
 					close: async () => {
 						// Pending approvals fail closed on shutdown: the hook gets a

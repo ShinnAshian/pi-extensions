@@ -19,13 +19,13 @@ import os from "node:os";
 import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { listAgyArtifacts } from "./artifacts.js";
-import { agyConversationDir } from "./agy-paths.js";
-import { loadConfig } from "./config.js";
-import { toAgyEffort, type AgyModelEntry } from "./models.js";
-import { detectQuotaNotice, type QuotaNotice } from "./quota-notice.js";
-import { redactText } from "./redact.js";
-import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.js";
+import { listAgyArtifacts } from "./artifacts.ts";
+import { agyConversationDir } from "./agy-paths.ts";
+import { loadConfig } from "./config.ts";
+import { toAgyEffort, type AgyModelEntry } from "./models.ts";
+import { detectQuotaNotice, type QuotaNotice } from "./quota-notice.ts";
+import { redactText } from "./redact.ts";
+import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.ts";
 
 export const IMAGE_AGENT_PREFIX = "pi-bridge-img-";
 

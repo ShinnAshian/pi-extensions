@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configWarningsMessage, loadConfig, migrateStaleDigestDefault, saveConfig } from "../src/config.js";
+import { configWarningsMessage, loadConfig, migrateStaleDigestDefault, saveConfig } from "../src/config.ts";
 
 function tmpConfig(): string {
 	return path.join(fs.mkdtempSync(path.join(os.tmpdir(), "agy-cfg-")), "config.json");
@@ -28,6 +28,7 @@ function withoutAgyEnvs(run: () => void): void {
 		"AGY_INACTIVITY_TIMEOUT_MIN",
 		"AGY_DEFAULT_THINKING",
 		"AGY_HANDOFF",
+		"AGY_CODEMODE_NATIVE_TOOLS",
 	] as const;
 	const prevs = keys.map((k) => [k, process.env[k]] as const);
 	for (const k of keys) delete process.env[k];
@@ -281,6 +282,7 @@ test("config: non-string enum values fall back instead of throwing (issue #23 re
 			assert.equal(c.bridgeTools, "codemode");
 			assert.equal(c.approvals.gateMode, "auto");
 			assert.equal(c.approvals.mode, "ask");
+			assert.equal(c.approvals.gateTools, "changes");
 			assert.equal(c.agent, undefined);
 			assert.equal(c.engine, "acp");
 		});
@@ -363,7 +365,7 @@ test("config: turn caps default TTY-aware (headless 20m) and round-trip", () => 
 		stubTTY(false, () => {
 			const c = loadConfig(p);
 			assert.equal(c.turnTimeoutMin, 20);
-			assert.equal(c.inactivityTimeoutMin, 5);
+			assert.equal(c.inactivityTimeoutMin, 10);
 		});
 		saveConfig({ turnTimeoutMin: 45, inactivityTimeoutMin: 0 }, p);
 		const next = loadConfig(p);
@@ -419,7 +421,7 @@ test("config: invalid turn cap values fall back to the defaults, 0 stays disable
 			saveConfig({ turnTimeoutMin: -3, inactivityTimeoutMin: "abc" as never }, p);
 			const c = loadConfig(p);
 			assert.equal(c.turnTimeoutMin, 20);
-			assert.equal(c.inactivityTimeoutMin, 5);
+			assert.equal(c.inactivityTimeoutMin, 10);
 		});
 	} finally {
 		if (prev === undefined) delete process.env.AGY_TURN_TIMEOUT_MIN;
@@ -749,3 +751,137 @@ test("config: handoff mode defaults to digest, env and file opt into sync, junk 
 		fs.rmSync(p, { force: true });
 	}
 });
+
+test("config: codemodeNativeTools defaults allow, round-trips, env wins, junk warns (issue #86)", () => {
+	const p = tmpConfig();
+	try {
+		withoutAgyEnvs(() => {
+			assert.equal(loadConfig(p).codemodeNativeTools, "allow");
+			fs.writeFileSync(p, JSON.stringify({ codemodeNativeTools: "deny" }));
+			assert.equal(loadConfig(p).codemodeNativeTools, "deny");
+			saveConfig({ askTool: false }, p);
+			const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
+			assert.equal(raw.codemodeNativeTools, "deny", "unrelated save keeps the value");
+		});
+		withoutAgyEnvs(() => {
+			process.env.AGY_CODEMODE_NATIVE_TOOLS = "allow";
+			assert.equal(loadConfig(p).codemodeNativeTools, "allow", "env wins over file");
+			delete process.env.AGY_CODEMODE_NATIVE_TOOLS;
+		});
+		withoutAgyEnvs(() => {
+			fs.writeFileSync(p, JSON.stringify({ codemodeNativeTools: "sometimes" }));
+			const c = loadConfig(p);
+			assert.equal(c.codemodeNativeTools, "allow");
+			assert.ok((c.parseWarnings ?? []).some((line) => line.includes("codemodeNativeTools")));
+		});
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("config: codemodeNativeRules parse, warn on bad entries and while switch is allow, and round-trip (issue #88)", () => {
+	const p = tmpConfig();
+	try {
+		withoutAgyEnvs(() => {
+			assert.deepEqual(loadConfig(p).codemodeNativeRules, {});
+			fs.writeFileSync(
+				p,
+				JSON.stringify({ codemodeNativeTools: "deny", codemodeNativeRules: { search_web: "web_search", schedule: true } }),
+			);
+			assert.deepEqual(loadConfig(p).codemodeNativeRules, { search_web: "web_search", schedule: true });
+			saveConfig({ askTool: false }, p);
+			const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
+			assert.deepEqual(raw.codemodeNativeRules, { search_web: "web_search", schedule: true }, "unrelated save keeps the rules");
+		});
+		withoutAgyEnvs(() => {
+			fs.writeFileSync(p, JSON.stringify({ codemodeNativeRules: { search_web: "web_search" } }));
+			const c = loadConfig(p);
+			assert.deepEqual(c.codemodeNativeRules, { search_web: "web_search" });
+			assert.ok(
+				(c.parseWarnings ?? []).some((line) => line.includes('codemodeNativeRules: ignored while codemodeNativeTools is not "deny"')),
+			);
+		});
+		withoutAgyEnvs(() => {
+			fs.writeFileSync(
+				p,
+				JSON.stringify({
+					codemodeNativeTools: "deny",
+					codemodeNativeRules: { search_web: "web_search", "bad.name": true, read_file: "read", call_mcp_tool: true, schedule: false },
+				}),
+			);
+			const c = loadConfig(p);
+			assert.deepEqual(c.codemodeNativeRules, { search_web: "web_search" });
+			assert.ok((c.parseWarnings ?? []).length >= 4, "each bad entry warns");
+		});
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+
+test("config: codemodeNativeRules env override and per-entry warnings (issue #88)", () => {
+	const p = tmpConfig();
+	try {
+		withoutAgyEnvs(() => {
+			fs.writeFileSync(
+				p,
+				JSON.stringify({
+					codemodeNativeTools: "allow",
+					codemodeNativeRules: { search_web: "web_search" },
+				}),
+			);
+			// AGY_CODEMODE_NATIVE_TOOLS=deny wins over the file: rules are used, no ignored warning.
+			process.env.AGY_CODEMODE_NATIVE_TOOLS = "deny";
+			const denied = loadConfig(p);
+			assert.equal(denied.codemodeNativeTools, "deny");
+			assert.deepEqual(denied.codemodeNativeRules, { search_web: "web_search" });
+			assert.equal(
+				(denied.parseWarnings ?? []).some((line) => line.includes("codemodeNativeRules: ignored")),
+				false,
+				"env deny activates the rules",
+			);
+			delete process.env.AGY_CODEMODE_NATIVE_TOOLS;
+			// env allow wins over a file deny: rules are ignored with a warning.
+			fs.writeFileSync(
+				p,
+				JSON.stringify({
+					codemodeNativeTools: "deny",
+					codemodeNativeRules: { search_web: "web_search" },
+				}),
+			);
+			process.env.AGY_CODEMODE_NATIVE_TOOLS = "allow";
+			const allowed = loadConfig(p);
+			assert.equal(allowed.codemodeNativeTools, "allow");
+			assert.ok(
+				(allowed.parseWarnings ?? []).some((line) => line.includes("codemodeNativeRules: ignored")),
+				"env allow ignores the rules",
+			);
+			delete process.env.AGY_CODEMODE_NATIVE_TOOLS;
+		});
+		withoutAgyEnvs(() => {
+			fs.writeFileSync(
+				p,
+				JSON.stringify({
+					codemodeNativeTools: "deny",
+					codemodeNativeRules: {
+						search_web: "web_search",
+						"bad.name": true,
+						read_file: "read",
+						call_mcp_tool: true,
+						schedule: false,
+					},
+				}),
+			);
+			const c = loadConfig(p);
+			assert.deepEqual(c.codemodeNativeRules, { search_web: "web_search" });
+			const warnings = c.parseWarnings ?? [];
+			assert.ok(warnings.some((line) => line.includes('"bad.name"')));
+			assert.ok(warnings.some((line) => line.includes("read_file is already covered")));
+			assert.ok(warnings.some((line) => line.includes("call_mcp_tool cannot be denied")));
+			assert.ok(warnings.some((line) => line.includes("codemodeNativeRules.schedule")));
+		});
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+

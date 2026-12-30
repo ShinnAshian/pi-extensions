@@ -16,7 +16,7 @@ import {
 	resolveAgyModel,
 	snapshotConversations,
 	type ModelEntry,
-} from "../src/peers/antigravity.js";
+} from "../src/peers/antigravity.ts";
 
 // Characterization suite for the Antigravity (agy) peer adapter, ported from
 // pi-ask-antigravity before its extension refactored onto this module. Pins:
@@ -294,6 +294,13 @@ describe("buildAgyArgs", () => {
 		const args = buildAgyArgs({ ...base, resolved: { model: "" } });
 		expect(args).not.toContain("--model");
 		expect(args).not.toContain("--effort");
+	});
+
+	it("adds --output-format stream-json only when requested (issue #85)", () => {
+		expect(buildAgyArgs({ ...base })).not.toContain("--output-format");
+		const args = buildAgyArgs({ ...base, outputFormat: "stream-json" });
+		expect(args[args.indexOf("--output-format") + 1]).toBe("stream-json");
+		expect(args[args.length - 2]).toBe("-p");
 	});
 });
 

@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 See [FORK_CHANGES.md](FORK_CHANGES.md) for full details and installation instructions.
 
+### Fixed
+
+- **Context-digest prompt block order** (`src/acp/frame-pack.ts`): ship the live user request ahead of `urn:pi-bridge:context-digest*` resources (matching `HISTORY_URI` / #44) so large `handoff: "full"` digests cannot tail-truncate the system prompt or user prompt.
+- **Usage disk cache & multi-account sync** (`src/usage.ts`, `extensions/index.ts`): clear the 60s `usage-cache.json` on account switch/rotation and bypass cache on quota false-alarm verification and modal refresh.
+
 ### Added
 
 - **Skills allow-list for agy** (`src/sys-prompt.ts`, `src/provider.ts`, `src/config.ts`): `skillsAllow` / `AGY_SKILLS_ALLOW` keeps only listed `<skill>` entries of pi's `<available_skills>`; dropped ones collapse into one "Unlisted skills … Roots: …" line. Unset = unchanged.
@@ -23,6 +28,199 @@ See [FORK_CHANGES.md](FORK_CHANGES.md) for full details and installation instruc
 ### Changed
 
 - Default `bridgeTools` surface changed from `"all"` to `"codemode"` (set `"bridgeTools": "all"` or `AGY_BRIDGE_TOOLS=all` to restore the upstream default).
+
+## [1.24.7] - 2026-12-28
+
+### Fixed
+
+- Clean idle-stall retries keep the warm ACP conversation and its prompt cache under `handoff: "sync"` (issue #91, thanks @atztao): a stalled turn whose `session/cancel` was answered with `cancelled` now records a resumable `clean-stall` instead of a hard invalidation, so Pi's auto-retry continues the same agy conversation (a parked-continuation retry sends the synthetic resume prompt, a user-turn retry re-sends the trailing user run) and settles through the sync checkpoint; previously a user-turn stall rebuilt a fresh conversation with the whole history re-injected, and a continuation stall's resume retry dropped the sync record so the next user turn rebuilt. Every mismatch (edited/branched transcript, a new turn, an uncarried steer, a late redelivery, a fresh rebuild conversation, or a stall on the retry itself) still falls back to the existing rebuild, and a failed `session/load` on a resume retry now rebuilds with the full history and a non-empty prompt instead of sending a bare resume prompt into a blank conversation. The ACP driver marks only a clean `cancelled` stall as `deadline: "stall"`, so a refusal racing the cancel grace or a grace kill is never treated as resumable.
+
+## [1.24.6] - 2026-12-28
+
+### Fixed
+
+- Lean agent mode can see large images (issue #89, thanks @yurialekseev): the staged lean agent now declares `tools: [read_file]`, so when agy offloads a large MCP tool-result image to a brain media file and hands the model a `file://` link, the model calls `read_file` on it and can view the image. Live-probed on agy 1.6.4: `tools: [read_file]` adds only `read_file` (no default toolset resurrection; `call_mcp_tool` and the bridge keep working) and large offloaded images become readable, at roughly 2-4k extra input tokens per request. The lean body teaches the offloaded-resource step (scoped to offloaded resources; workspace reads stay on the pi tools). Requires `agy >= 1.6.4`: older pinned builds resurrect the full default native toolset when a `tools:` key is set (no version gate, because `agy` auto-updates).
+- ACP idle stalls (issue #90, thanks @atztao): the stall error now reads `ACP stalled: timed out after Nm with no output` (and the stream-json equivalent), which Pi's auto-retry classifies as retryable, so unattended runs recover instead of halting. On ACP the idle stall cancels the turn in place with a 2.5s grace before killing `agy acp`, so the process stays warm for the retry (conversation reuse depends on the existing binding; a sync-handoff rebuild on the retryable error is unchanged); a cancelled or rejected stalled prompt settles as that retryable error (never as a plain abort, and the reused-session reload retry never re-prompts after it), while a user abort during the grace stays aborted. The stall log record now carries `idleMs`, `textDeltas`, `thoughtDeltas`, `toolCalls`, `parks`, `model` and `effort`.
+
+### Changed
+
+- `inactivityTimeoutMin` default raised from 5 to 10 minutes: high-effort turns with large codemode tool-call payloads can be silent for minutes while agy generates arguments with no incremental frames.
+
+## [1.24.5] - 2026-12-26
+
+### Added
+
+- Extra codemode native-tool routing rules (issue #88, thanks @atztao): `codemodeNativeRules` (default `{}`, only while `codemodeNativeTools: "deny"`) maps additional agy native tools to the Pi tool they are gated on (`"search_web": "web_search"`, `"invoke_subagent": "subagent"`) or to `true` for an unconditional deny while the policy is active (`"schedule": true`); the `ask_question` rule is skipped while `acp.elicitation` is on. Rules join the same routing hook matcher and approval-server short-circuit, resolve at each ACP spawn, reject base-map/reserved/badly-named entries with a config warning, and are listed per rule (denied or skipped, with the reason) in `/agy doctor`. Live-probed on agy 1.6.4 (`scripts/probe-codemode-rules.mjs`): `schedule`, `ask_question`, `search_web` and `invoke_subagent` all fire PreToolUse and honor a deny. Also fixed: the realm routing state now latches only after the hook merge succeeds, and doctor reports the staged policy when one exists.
+
+## [1.24.4] - 2026-12-26
+
+### Added
+
+- Opt-in codemode native-tool routing policy (issue #86, thanks @atztao): with `codemodeNativeTools: "deny"` (env `AGY_CODEMODE_NATIVE_TOOLS`) under ACP + `bridgeTools: "codemode"`, a session-scoped PreToolUse hook rejects the overlapping native file/shell tools (`read_file`, `write_file`, `edit_file`, `run_command` and the legacy write/edit aliases) and tells the model to do the work through Pi codemode, but only when codemode and the matching pi capability are active (partial coverage: `read_file`→`read`, `run_command`→`bash` or `powershell`); writes inside agy's `artifactDirectoryPath` stay allowed, bridge MCP tools and unrelated native tools are untouched, and the routing group sorts before the approval-gate group with a server-side short-circuit so no approval dialog appears for a policy-denied call. It controls execution only and fails open on hook errors/timeouts (a routing preference, not a sandbox). `/agy doctor` reports the state. [src/codemode-policy.ts](src/codemode-policy.ts), [src/approval-hook.ts](src/approval-hook.ts), [src/acp/connection.ts](src/acp/connection.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/mcp-server.ts](src/mcp-server.ts), [src/runtime.ts](src/runtime.ts), [src/config.ts](src/config.ts), [extensions/index.ts](extensions/index.ts), [README.md](README.md), [tests/codemode-policy.test.ts](tests/codemode-policy.test.ts), [scripts/probe-codemode-policy.mjs](scripts/probe-codemode-policy.mjs).
+
+### Changed
+
+- The codemode prompt notes now point scripts to pi's `api()` lookup instead of the legacy `searchTools`/`describeTool` helpers, and no longer claim codemode takes only one argument (agy adds a `toolSummary` argument on eager MCP tools; issue #84, thanks @atztao). The mixed note drops the obsolete `codemode.json` manifest hint, and the lean-agent fallback text follows the same wording. [src/provider.ts](src/provider.ts), [src/lean-agent.ts](src/lean-agent.ts), [tests/provider-sysprompt.test.ts](tests/provider-sysprompt.test.ts), [tests/lean-agent.test.ts](tests/lean-agent.test.ts).
+
+### Fixed
+
+- An `agy acp` process booted offline (fail-closed plugin policy, MCP handshake skipped) is no longer reused after a setup failure (issue #87, thanks @ThatAmuzak): `AcpDriver` now recycles the connection when `session/new`, the post-load fresh session, or model/mode config apply fails, so the next turn spawns a fresh process and loads the Pi Bridge MCP server. As defense in depth, the first prompted turn of a connection compares the bridge's `tools/list` count against its spawn-time baseline (`mcpListCount`); a missing handshake logs `mcp-handshake-missing` and recycles once until a hit is seen, so an admin policy that really disables MCP cannot cause a respawn every turn. [src/acp/driver.ts](src/acp/driver.ts), [src/mcp-server.ts](src/mcp-server.ts), [src/runtime.ts](src/runtime.ts), [extensions/index.ts](extensions/index.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/helpers/fake-acp-server.mjs](tests/helpers/fake-acp-server.mjs), [scripts/probe-offline-acp.mjs](scripts/probe-offline-acp.mjs).
+
+- Concurrent `AskAntigravity` runs can no longer bind another session's `conversationId` and edit the wrong workspace (issue #85, thanks @alesierraalta): the tool now runs agy with `--output-format stream-json` and takes the conversation id agy reports in its `init` event (`result.conversation_id` as backup), with the answer text and live partial output read from the stream. The conversations-dir snapshot, during-run FD poll and post-exit guessing loop are removed; a missing id leaves the handle empty. A non-success `result.status` now fails the run even when the process exits 0, in blocking and background modes. [src/ask-tool.ts](src/ask-tool.ts), [tests/ask-tool-conversation.test.ts](tests/ask-tool-conversation.test.ts), [tests/fixtures/fake-agy-ask.mjs](tests/fixtures/fake-agy-ask.mjs).
+
+## [1.24.3] - 2026-12-25
+
+### Fixed
+
+- Pi's `powershell` builtin is now bridged on Windows (issue #83, thanks @ThatAmuzak): it joins the core file and shell builtins list (`PI_DEFAULT_TOOL_NAMES`, the lean-agent direct list, and the ACP note), so an active `powershell` tool reaches agy directly under `bridgeTools: "all"` on ACP instead of falling back to agy's native `run_command` (which the reporter observed running legacy Windows PowerShell 5.1). Note the behavior change: bridged `powershell` runs pi-side and is not gated by `approvals.mode` or `skipPermissions` (like bridged bash on ACP), and permission extensions matching only `bash` do not match it. The ACP note now gates on an active `bash` or `powershell` and is built from the tools actually active in pi (it lists only those builtins and names the active shell, `acpToolNote()`), and the tool-priority note says "Pi Bridge shell tool" instead of naming bash only. [src/bridge-catalog.ts](src/bridge-catalog.ts), [src/lean-agent.ts](src/lean-agent.ts), [src/provider.ts](src/provider.ts), [docs/ENGINES.md](docs/ENGINES.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [tests/bridge-catalog.test.ts](tests/bridge-catalog.test.ts), [tests/lean-agent.test.ts](tests/lean-agent.test.ts), [tests/provider-sysprompt.test.ts](tests/provider-sysprompt.test.ts), [tests/sysprompt-agent.test.ts](tests/sysprompt-agent.test.ts).
+
+## [1.24.2] - 2026-12-25
+
+### Added
+
+- Opt-in `approvals.gateTools: "all"` (`AGY_APPROVALS_GATE_TOOLS=all`) gates every agy native tool call through pi, not only the mutating set (issue #79, thanks @Chaldron). It stages the catch-all `PreToolUse` matcher, maps native reads to the hidden dedicated `agy_read` tool (resolved `path`) and every other native tool to `agy_tool` (`{tool, path?, args}`), keeps mutating tools on their existing mapping, excludes the bridge's own MCP tools server-side while other MCP servers' tools stay gated, and dedupes duplicate hook fires by agy `toolCall.id` so both pollers share one park and decision. `AskAntigravity` consults are refused under `gateTools: "all"` (no streaming turn to park every call into). Default stays `changes` (commands, writes, edits). The `/agy` settings picker gains an "Approval gate covers" row (`changes` | `all`) with the trade-offs in its description, the staged coverage is latched for the session so a mid-session config change cannot drift from the staged hook matcher, and an unparseable `approvals.gateTools` value now surfaces a config warning. [extensions/index.ts](extensions/index.ts), [src/approval-gate.ts](src/approval-gate.ts), [src/approval-hook.ts](src/approval-hook.ts), [src/mcp-server.ts](src/mcp-server.ts), [src/provider.ts](src/provider.ts), [src/config.ts](src/config.ts), [src/ask-tool.ts](src/ask-tool.ts), [docs/APPROVAL-GATE.md](docs/APPROVAL-GATE.md), [tests/approval-park.test.ts](tests/approval-park.test.ts), [tests/approval-gate.test.ts](tests/approval-gate.test.ts), [tests/approval-hook.test.ts](tests/approval-hook.test.ts), [tests/gate-startup.test.ts](tests/gate-startup.test.ts), [scripts/probe-gate-all.mjs](scripts/probe-gate-all.mjs).
+
+### Fixed
+
+- The startup credential hint no longer fires on a keyring-only login that leaves no marker files on disk (Windows, issue #81, thanks @woui003woui): when `hasAntigravityAuthMetadata()` finds no marker, `checkAgySetup()` now runs `agy login --status` (shared `probeLoginStatus` from [src/account.ts](src/account.ts)) before warning. A `signed_in` status stays silent; `signed_out`, `unknown` and `unavailable` keep the hint (fail-soft). The probe runs fire-and-forget so a slow `agy` never delays the version check, and the once-flag is set before the await so concurrent checks warn at most once. [extensions/index.ts](extensions/index.ts), [src/account.ts](src/account.ts), [src/auth-state.ts](src/auth-state.ts), [tests/auth-hint.test.ts](tests/auth-hint.test.ts), [tests/helpers/gate-session.ts](tests/helpers/gate-session.ts).
+
+### Changed
+
+- Internal relative imports use explicit `.ts` specifiers instead of `.js` (issue #82, thanks @ThatAmuzak). Published packages ship raw TypeScript, and under pi's jiti loader every relative `.js` specifier triggered ~114 `fs.statSync` probes (ENOENT) before falling back to `.ts`; measured in the workspace with the converted libraries loaded, the bridge entry drops from 28,087 to 363 `statSync` calls. The two library packages publish first so installed copies carry the same specifiers. Root `tsconfig.json` enables `allowImportingTsExtensions`, and a guard test fails on any relative `.js` or extensionless specifier in the bridge, `pi-tui-dialogs` and `pi-ask-shared` source, test and script files. [tests/no-js-specifiers.test.ts](tests/no-js-specifiers.test.ts).
+- Dedicated approval gate with `approvals.mode: "allow"` no longer toasts `Antigravity warning: approval-dedicated-allow` on every session start: the event now logs at info level (`AGY_DEBUG=1`), and `/agy doctor` shows the active `approvals.mode` value with a NOT-gated note when it is `allow` (issue #80, thanks @Chaldron; [extensions/index.ts](extensions/index.ts), [tests/gate-startup.test.ts](tests/gate-startup.test.ts)).
+
+## [1.24.1] - 2026-12-23
+
+### Changed
+
+- ACP `run_command` calls render as a pi-style shell card (command header, five-line output tail with expand hint, exit-code note on failure, success or error background, and `Took` duration) instead of a one-line label. ACP failures now read `content[]` or object `rawOutput` instead of showing `tool failed`, failed calls carry their command and duration, and persisted shell output keeps the tail with an honest omitted-line count ([extensions/index.ts](extensions/index.ts), [src/shell-display.ts](src/shell-display.ts), [src/acp/events.ts](src/acp/events.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/provider.ts](src/provider.ts), [tests/native-shell-card.test.ts](tests/native-shell-card.test.ts), [tests/shell-display.test.ts](tests/shell-display.test.ts), [tests/acp-events.test.ts](tests/acp-events.test.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/provider-streaming.test.ts](tests/provider-streaming.test.ts)).
+
+### Fixed
+
+- Compaction, ephemeral-summary, and `agent_end` preempts now unwind parked ACP turns in-place via `session/cancel` (`AcpDriver.preempt()`) instead of killing and respawning `agy acp` with `close("recycle")`, keeping the live ACP process, held session, and Gemini prompt cache warm (falling back to `close("recycle")` if `session/cancel` throws or times out) (issue #78, thanks @LuciMars; [src/driver-types.ts](src/driver-types.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/compaction-preempt.ts](src/compaction-preempt.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/compaction-preempt.test.ts](tests/compaction-preempt.test.ts)).
+- Stale `AcpConnection.start()` settlement and delayed child exits after recycle, abort, or shutdown during `initialize` no longer clobber a queued replacement connection's state or delete its shared deterministic `--gemini-dir` staged home ([src/acp/connection.ts](src/acp/connection.ts), [src/acp/driver.ts](src/acp/driver.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts)).
+
+## [1.24.0] - 2026-12-22
+
+### Added
+
+- `/agy quota` caches a successful usage report for 60 seconds in `<agentDir>/antigravity-bridge/usage-cache.json` (mode 0600, atomic write), so repeated checks skip the `agy --print /usage` spawn while stale, corrupt, or future-dated entries fall through to a fresh fetch ([src/usage.ts](src/usage.ts), [tests/usage.test.ts](tests/usage.test.ts)).
+- Tool argument normalization renames unambiguous string aliases (for example `path` to `file_path`), rejects missing required keys with a rendered signature for direct MCP tools and `bridge_call_tool`, and logs renamed keys ([src/tool-args.ts](src/tool-args.ts), [src/mcp-server.ts](src/mcp-server.ts), [src/bridge-catalog.ts](src/bridge-catalog.ts), [tests/tool-args.test.ts](tests/tool-args.test.ts), [tests/mcp-server.test.ts](tests/mcp-server.test.ts), [tests/bridge-catalog.test.ts](tests/bridge-catalog.test.ts)).
+- `/agy sessions` lists saved Antigravity sessions over ACP `session/list` (paged, newest first, deduped), replays the selected one through `session/load`, forks it via `session/fork`, creates a new Pi session with the replayed transcript, and binds the fork id so the next Antigravity turn continues a copy instead of appending to the original. Bridge system-prompt and digest scaffolding is stripped from imported user messages; late tool results update their emitted toolResult; imported images are size-capped; an empty replay or missing Pi session id aborts without binding. It never reads or writes local agy SQLite files ([src/acp/connection.ts](src/acp/connection.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/session-import.ts](src/session-import.ts), [extensions/index.ts](extensions/index.ts), [tests/session-import.test.ts](tests/session-import.test.ts), [tests/acp-fork-handler.test.ts](tests/acp-fork-handler.test.ts)).
+- ACP form elicitation is opt-in through `acp.elicitation` (default off, `AGY_ACP_ELICITATION`, `/agy elicitation on|off`, settings picker). When enabled, new ACP connections advertise `elicitation: { form: {} }` and route `elicitation/create` questions through Pi select/input dialogs, with per-dialog locking, session-id validation, required-schema validation, timeout and connection-death cancellation. Changing the setting recycles an idle connection on next use; an active turn keeps its handshake. When disabled, agy asks in normal chat text ([src/acp/connection.ts](src/acp/connection.ts), [src/acp/elicitation.ts](src/acp/elicitation.ts), [src/elicitation-ui.ts](src/elicitation-ui.ts), [src/config.ts](src/config.ts), [extensions/index.ts](extensions/index.ts), [tests/elicitation.test.ts](tests/elicitation.test.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts)).
+- ACP `initialize` now sends `clientInfo` `{name: "pi-antigravity-bridge", title: "Pi Antigravity Bridge", version}` ([src/acp/connection.ts](src/acp/connection.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts)).
+- Dedicated approval-gate mode (`approvals.gateMode: "dedicated"` / `AGY_APPROVALS=dedicated`) now registers hidden `agy_bash`, `agy_write`, and `agy_edit` gate tools that preserve builtin input shapes (`command`, `path`, `edits`) without replacing pi's builtins or bridging over MCP (issue #75). Third-party permission extensions matching `bash`/`write`/`edit` do not gate `agy_*`, so `approvals.mode` is the sole policy in dedicated mode; startup warns when `approvals.mode` is `allow`, and refuses the gate with `--tools`/`--no-tools` guidance if pi filters out any `agy_*` tool ([src/approval-gate.ts](src/approval-gate.ts), [src/bridge-catalog.ts](src/bridge-catalog.ts), [src/provider.ts](src/provider.ts), [extensions/index.ts](extensions/index.ts), [docs/APPROVAL-GATE.md](docs/APPROVAL-GATE.md)).
+
+### Changed
+
+- ACP `allow_always` / `reject_always` memory keys include a digest of `toolCall.rawInput` and `toolCall.locations`, so identical titles over different inputs prompt again ([src/acp/connection.ts](src/acp/connection.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/permission-key.test.ts](tests/permission-key.test.ts)).
+
+### Fixed
+
+- Shadow approval-gate mode (`approvals.gateMode: "shadow"`) now refuses all three shadow tools and keeps provider turns refused when `bash`, `write`, or `edit` is already owned by a non-builtin source, reporting the colliding owner and pointing to `dedicated` mode in `/agy doctor` and `AskAntigravity` refusals (issue #75). The bridge's own shadows remain exempt across `/new`, `/resume`, and `/fork` restarts ([src/approval-gate.ts](src/approval-gate.ts), [src/ask-tool.ts](src/ask-tool.ts), [extensions/index.ts](extensions/index.ts), [tests/gate-startup.test.ts](tests/gate-startup.test.ts)).
+- Every spawned `agy` process inherits loopback hosts (`localhost`, `127.0.0.1`, `::1`) in both `NO_PROXY` and `no_proxy`, preserving existing entries and mirroring a single spelling to both, so user proxy settings cannot route local MCP traffic off loopback ([src/proxy-env.ts](src/proxy-env.ts), [tests/proxy-env.test.ts](tests/proxy-env.test.ts)).
+
+## [1.23.13] - 2026-12-22
+
+### Fixed
+
+- `AskAntigravity` no longer opens a console window on Windows (issue #74). The `agy` spawn keeps `detached` off win32 (`agySpawnDetached`) and tree kills go through `createKillTree` from `@estebanforge/pi-ask-shared`, so timeouts and `/agy-stop` use `taskkill /T /F` on Windows ([src/ask-tool.ts](src/ask-tool.ts), [tests/windows-hide.test.ts](tests/windows-hide.test.ts)).
+
+## [1.23.12] - 2026-12-21
+
+### Fixed
+
+- The startup credential hint no longer fires on a keychain-only agy login (issue #73). `antigravityAuthMetadataPaths()` now also watches the unified-session marker (`~/.gemini/antigravity-unified-session`) and the unified file-store pair (`~/.gemini/antigravity-cli/antigravity-oauth-token-unified` and `antigravity-oauth-token-unified-session`), still by stat metadata only and never by reading contents. Observed on agy 1.6.1 on macOS, the keychain-only login leaves the empty session marker; agy 1.5.30+ uses that marker to select the unified keychain slot, so the hint stays quiet without a keychain probe ([src/auth-state.ts](src/auth-state.ts), [tests/auth-state.test.ts](tests/auth-state.test.ts)).
+- Compaction and `/tree` summaries no longer deadlock behind a parked ACP turn whose bridge call escalated (issue #72). The preempt now closes escalated parks too (their results can only reach agy through the blocked continuation, and they stay pollable for late delivery), and `runTurnDriver` guards every `cacheRetention: "none"` pass with the same preempt so handler order cannot reopen the gap. A queued `run()` in both drivers now rejects immediately when its abort signal fires (FIFO slot preserved, no dispatch), and the provider finalizes that rejection as aborted, so Escape terminates a waiting summary instead of hanging until the parked turn ends. [src/compaction-preempt.ts](src/compaction-preempt.ts), [src/turn-queue.ts](src/turn-queue.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/driver.ts](src/driver.ts), [src/provider.ts](src/provider.ts), [tests/compaction-preempt.test.ts](tests/compaction-preempt.test.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/driver.test.ts](tests/driver.test.ts), [tests/provider-compaction-lifecycle.test.ts](tests/provider-compaction-lifecycle.test.ts).
+
+## [1.23.11] - 2026-12-20
+
+### Changed
+
+- **The AskAntigravity default model is now `gemini-helium` (was `gemini-4-hydrogen`).** Google's helium line replaces hydrogen as the current fast all-rounder; the stable slug is `gemini-helium` (no `-4-`), and hydrogen stays in the agy 1.6.1 catalog, so existing configs pinned to `gemini-4-hydrogen` keep resolving. `DEFAULTS.defaultModel` ([src/config.ts](src/config.ts)), the ask-tool `model` param description ([src/ask-tool.ts](src/ask-tool.ts)), and the `/agy` dialog values ([extensions/index.ts](extensions/index.ts)) follow the new line. `FALLBACK_MODELS` moves `gemini-helium` into the first slot so the offline picker default stays aligned with the configured default (hydrogen keeps its second slot; tier comment re-synced against agy 1.6.1, 2026-12-20). [src/models.ts](src/models.ts).
+
+## [1.23.10] - 2026-12-20
+
+### Added
+
+- Deterministic codepoint sorting for the advertised MCP bridge catalog: `directDefs` in `bridgeCatalogSplit()` (both `all` and `codemode` modes), proxied tool names before truncation in `bridgeToolInfoDef()`, `names: ["*"]` output in `formatBridgeToolInfo()`, and `scanSkills()` (covering both `catalogSummary()` and `activateSkillSchema()`'s `enum`, sorted after first-wins collision dedupe) (issue #70, requested by @atztao). [src/bridge-catalog.ts](src/bridge-catalog.ts), [src/skills.ts](src/skills.ts), [tests/bridge-catalog.test.ts](tests/bridge-catalog.test.ts), [tests/skills.test.ts](tests/skills.test.ts).
+- MCP `annotations: { readOnlyHint: true, destructiveHint: false }` (frozen `READ_ONLY_ANNOTATIONS`) on bridge-local read-only tools (`bridge_tool_info`, `bridge_poll_result`, `activate_skill`) and strictly `sourceInfo`-verified builtin read-only tools (`read`, `grep`, `find`, `ls`) — `source === "builtin"` and `path === "builtin:<name>"`; spoofed overrides, missing paths, `codemode`, `bash`, `edit`, `write`, and `bridge_call_tool` stay unannotated (issue #70, requested by @atztao). **Behavior change:** live-verified on agy 1.6.1 (2026-12-20) that `mode: "auto"` skips `session/request_permission` for these tools; Pi-side permission extensions still gate the real tool round-trip. [src/bridge-catalog.ts](src/bridge-catalog.ts), [extensions/index.ts](extensions/index.ts), [tests/bridge-catalog.test.ts](tests/bridge-catalog.test.ts), [tests/mcp-server.test.ts](tests/mcp-server.test.ts).
+- Native ACP `session/fork` for tip `/clone` (issue #70, requested by @atztao): `session_before_fork` forks the live held ACP session before respawn when `position === "at"` and `entryId === getLeafId()` with clean parent state (`canForkSession()` / `planForkRecord()` refuse `sync.inFlight`, `sync.invalidReason`, pending compaction handoff, or busy round-trips). The cloned binding travels through `BridgeRealm`'s pending-fork `Map` (keyed by `previousSessionFile`, 30s TTL, entry-count check, cleared on non-`fork` `session_start` or non-tip `session_before_fork`) into an early `session_start(reason: "fork")` handler. `AcpDriver.fork()` never spawns a connection, requires `holds(sessionId)`, and bounds the RPC to 5s without tearing down the live connection. `/fork` (`position: "before"`) and mid-history `/tree` remain on replay. [src/acp/connection.ts](src/acp/connection.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/runtime.ts](src/runtime.ts), [src/sessions.ts](src/sessions.ts), [extensions/index.ts](extensions/index.ts), [tests/acp-fork.test.ts](tests/acp-fork.test.ts), [tests/acp-fork-handler.test.ts](tests/acp-fork-handler.test.ts), [tests/helpers/fake-acp-server.mjs](tests/helpers/fake-acp-server.mjs).
+
+### Fixed
+
+- ACP staged home path stays stable across same-process respawns (`session/load` after recycle/crash/mid-turn preempt), preventing Gemini prompt-cache misses caused by `agy` embedding the random `--gemini-dir` suffix near the top of its system prompt (issue #71, reported and prototyped by @LuciMars). `stageAgyHome()` accepts a validated `stableTag` to reuse `<prefix>-<pid>-<tag>` with atomic `mcp_config.json` / `GEMINI.md` / config-file refreshes, stale config pruning, and removal of deleted global `GEMINI.md` / `antigravity-cli` entries. Each `AcpDriver` generates its own tag once so same-PID sessions stay isolated (no `hooks.json` / lean-agent collisions) and the existing sweep regex still matches. `AcpConnection` adds `keepOnExit`, `stagedHome`, and `releaseHomeOnExit()` so an exiting old child cannot delete a respawned child's home, while pre-spawn failures discard the staged home immediately. `AcpDriver` cleans up on `start()` failure, `close("shutdown")`, and every `session_shutdown` via `releaseHome()` (surviving drivers re-stage at the same path; `/reload` creates a new driver with a fresh tag). `stream-json` stays unchanged since its staged home is already cached per factory. [src/acp/home.ts](src/acp/home.ts), [src/acp/connection.ts](src/acp/connection.ts), [src/acp/driver.ts](src/acp/driver.ts), [extensions/index.ts](extensions/index.ts), [tests/agy-home.test.ts](tests/agy-home.test.ts), [tests/acp-connection.test.ts](tests/acp-connection.test.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/helpers/fake-acp-server.mjs](tests/helpers/fake-acp-server.mjs).
+
+## [1.23.9] - 2026-12-20
+
+### Fixed
+
+- `auth-metadata` joins `warnToastText()`'s silent set next to `turn-end` so non-TUI UIs that surface `activeUi.notify` calls (e.g. gentle-desk) no longer show a persistent generic `Antigravity warning: auth-metadata` notice, and TUI/headless runs no longer get a duplicate warning alongside `checkAgySetup()`'s friendly credential hint (issue #69, reported by @ashcroft08). `AGY_DEBUG=1` still records the event in the daily log. [src/warn-toast.ts](src/warn-toast.ts), [tests/warn-toast.test.ts](tests/warn-toast.test.ts).
+
+## [1.23.8] - 2026-12-18
+
+### Changed
+
+- `FALLBACK_MODELS` (the offline picker used when `agy models` fails at load) now mirrors the agy 1.6.0 catalog: adds `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium` (effort tiers as offered; carbon has no xhigh), the fixed-slug Orchestrator pair, and `claude-opus-5-5`; drops the retired `gemini-3.8-flash` / `gemini-3.1-pro` bases; `gemini-4-hydrogen` gains its xhigh tier and keeps the first slot as the offline default. [src/models.ts](src/models.ts).
+
+## [1.23.7] - 2026-12-18
+
+### Fixed
+
+- ACP driver stall/timeout warns now reach their friendly toasts ("Antigravity stalled with no output; the turn was stopped" / "Antigravity turn timed out") instead of the raw "Antigravity warning: stall" generic: the ACP driver logs bare `stall` / `timeout` event names while the warn-to-toast wrapper matched only the stream-json suffixed forms (`stall:<turnId>` / `timeout:<turnId>`) (issue #67, reported by @atztao). `turn-end` joins the silent set next to `abort:` / `connection-exited`: every failed turn already finalizes with an error block in pi, so the extra "Antigravity warning: turn-end" toast was duplicate noise. Classification moved into the pure `warnToastText()` (both drivers' event-name contract pinned by tests). [src/warn-toast.ts](src/warn-toast.ts), [extensions/index.ts](extensions/index.ts), [tests/warn-toast.test.ts](tests/warn-toast.test.ts).
+- ACP `agy-usage` footer and `turn-usage` logs now capture exact `PromptResponse.usage` (`cacheRead`) on `message_end`, supersede mid-turn synthetic/empty `toolUse` entries from the same prompt, and show `cache —` until a cache read is observed rather than always displaying `cache 0%` (issue #68, reported by @LuciMars). The accumulator keeps its per-run reset at `agent_end`; `acp.usageEstimate: "off"` keeps the footer silent even for exact numbers, and settled absolutes are the context-clamped counts (the cache ratio stays exact). [extensions/index.ts](extensions/index.ts), [tests/acp-usage-status.test.ts](tests/acp-usage-status.test.ts).
+
+## [1.23.6] - 2026-12-17
+
+### Fixed
+
+- Text-only `sync` history rebuilds and `onSessionLoadFailed` swaps over the 3 MiB outbound frame budget now fall back to `digest` (when `digest` is enabled) and latch `sync.digestFallback` permanently for the session instead of deadlocking without triggering auto-compaction, and `OutboundFrameBudgetError` prefixes `prompt is too long:` so non-sync overflows trigger `pi-ai`'s `isContextOverflow()` (issue #66, reported by @atztao). [src/provider.ts](src/provider.ts), [src/acp/frame-pack.ts](src/acp/frame-pack.ts), [tests/provider-sync.test.ts](tests/provider-sync.test.ts).
+- Routine `preemptParkedTurnOnAgentEnd()` teardowns no longer emit spurious `"warn"` logs (`round-trip-fail`, `call-tool-fail`, `turn-end`): non-tombstoned `dropPending` failures and `FAIL_REASON_AGENT_END` tool aborts log at `"debug"`, and `onTurnEnd` logs deliberate `agent-end` / `compaction` recycles at `"info"` via `isRoutinePreemptError()` (issue #66, reported by @atztao). [src/provider.ts](src/provider.ts), [src/compaction-preempt.ts](src/compaction-preempt.ts), [extensions/index.ts](extensions/index.ts), [tests/compaction-preempt.test.ts](tests/compaction-preempt.test.ts).
+- Real-filesystem-path guidance (`Your native file tools such as view_file only read brain artifacts...`) now lives in `ACP_TOOL_NOTE` instead of `TOOL_PRIORITY_NOTE`, so it only ships when ACP runs with `bridgeTools: "all"` and active builtins rather than advertising unbridged tools under `bridgeTools: "none"`, `stream-json`, or narrowed toolsets (issue #65, reported by @choisunwoo715-alt). [src/provider.ts](src/provider.ts), [tests/provider-sysprompt.test.ts](tests/provider-sysprompt.test.ts).
+
+## [1.23.5] - 2026-12-16
+
+### Added
+
+- Configurable escalation and poll-handoff settings (`pollHandoffAfter`, `escalateLongToolsMs`, `escalatedTimeoutMs`, with `AGY_POLL_HANDOFF_AFTER`, `AGY_ESCALATE_LONG_TOOLS_MS`, and `AGY_ESCALATED_TIMEOUT_MS` env overrides) so long-horizon workflows can tune the synchronous window, escalated TTL, or immediate turn-end handoff (`pollHandoffAfter: 0`) (issue #63). [src/config.ts](src/config.ts), [src/provider.ts](src/provider.ts), [extensions/index.ts](extensions/index.ts), [README.md](README.md), [tests/acp-config.test.ts](tests/acp-config.test.ts).
+
+### Fixed
+
+- Native `run_command` background waits with `NotificationTimeoutSeconds` no longer trip the inactivity stall guard (`ACP stalled for Nm with no output` / `agy stalled for Nm with no output`) on either engine while waiting for the wakeup notification (issue #64, reported by @kevinsleegerslameco). [src/driver-types.ts](src/driver-types.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/driver.ts](src/driver.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/driver.test.ts](tests/driver.test.ts).
+- Pi tools returning `terminate: true` (such as `goal_wait` / `goal_complete` / `goal_blocked`) no longer leave `agy` parked until escalation and polling loops: `pi.on("agent_end", ...)` now drops pending round-trips (including escalated ones) without recording `#dead` tombstones (`ToolRoundTrips.dropPending`) and closes any parked `agy` turn (`preemptParkedTurnOnAgentEnd`), preventing zombie `bridge_poll_result` loops and spurious `"Late tool delivery"` messages on wake-up (issue #63). [src/provider.ts](src/provider.ts), [src/compaction-preempt.ts](src/compaction-preempt.ts), [extensions/index.ts](extensions/index.ts), [tests/compaction-preempt.test.ts](tests/compaction-preempt.test.ts).
+
+### Changed
+
+- `codemodeCatalog()` now promotes `exposure: "model-only"` tools (e.g. `tool_search` and extension `model-only` tools) and `direct-tools.txt` extras into `directDefs` (with `_meta: { "antigravity/alwaysLoad": true }`) and omits `exposure: "codemode"` / `"deferred"` tools from `proxied` in `codemode` mode, matching Pi 1.10's tool exposure contract. [src/bridge-catalog.ts](src/bridge-catalog.ts), [src/provider.ts](src/provider.ts), [extensions/index.ts](extensions/index.ts), [README.md](README.md), [tests/bridge-catalog.test.ts](tests/bridge-catalog.test.ts).
+
+## [1.23.4] - 2026-12-15
+
+### Fixed
+
+- Direct bridge tool definitions now carry `_meta: { "antigravity/alwaysLoad": true }` on `tools/list` (`directDefs` across `all`, `mcp`, and `codemode` modes), opting direct tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `direct-tools.txt` extras, and `codemode`) back into eager schema loading on `agy 1.5.26+` while keeping `bridge_tool_info`, `bridge_call_tool`, `activate_skill`, and `bridge_poll_result` lazy (issue #62). [src/bridge-catalog.ts](src/bridge-catalog.ts), [src/mcp-server.ts](src/mcp-server.ts), [extensions/index.ts](extensions/index.ts), [tests/bridge-catalog.test.ts](tests/bridge-catalog.test.ts), [tests/mcp-server.test.ts](tests/mcp-server.test.ts).
+- Permission-extension auto-detection (`packagesFrom()` in `approval-detect.ts`) now reads `entry.source` from object-form `packages` entries in Pi `settings.json` instead of filtering out non-string entries (issue #62). [src/approval-detect.ts](src/approval-detect.ts), [tests/approval-detect.test.ts](tests/approval-detect.test.ts).
+
+## [1.23.3] - 2026-12-14
+
+### Added
+
+- Security guarantees doc: one table mapping each security surface (redaction shapes, daily-log value scanning, bridge MCP token auth, web-tool result gating, approval-gate fail-closed paths) to the regression test that fails when the guarantee breaks, so a dropped test or a drifted claim shows up in review instead of in production. [docs/security-guarantees.md](docs/security-guarantees.md).
+
+### Fixed
+
+- Secret redaction missed several secret shapes that free-text surfaces (stderr tails, error messages, log values) can carry: authorization codes (4/0A...) and OAuth client secrets (GOCSPX-...) matched nowhere, bare JWTs matched only when a named id_token field prefixed them, credentials in URL userinfo (https://user:pass@host) were untouched, Bearer credentials outside header syntax were untouched, password fields sat outside the token-ish field list, and credential header lines redacted only the first whitespace-delimited token (an Authorization: Basic credential or every cookie pair after the first survived). All now collapse to `<redacted>` (userinfo keeps its scheme, `https://<redacted>@`; header lines collapse the whole line after the key), with deliberate bounds: the JWT pattern caps only its header segment (256 chars; they are short by construction) so hostile dot-free runs stay linear instead of backtracking quadratically (an unbounded pattern took 11s on a 200 KB run) while oversized Keycloak/Azure/Okta payloads still redact, bare Bearer values must contain a digit or run 24+ characters so prose survives, and the authorization field joins the token-ish list so JSON-shaped headers stop leaking. Text that merely contains pattern fragments stays byte-identical ("Bearer authentication failed", "the Bearer of bad news", "desk-...", PWD= env paths, URLs with @ only in the path); the one accepted over-redaction (a prose word colliding with a header key wipes the rest of the line) is pinned as a test decision. [src/redact.ts](src/redact.ts), [tests/redact.test.ts](tests/redact.test.ts).
+
+## [1.23.2] - 2026-12-12
+
+### Fixed
+
+- Long quota resets no longer re-spawn agy on every retry (issue #61): pi's default retry budget (3 attempts, 2/4/8s backoff) cannot outlast a reset counted in hours, yet each attempt re-invoked agy and re-streamed the quota warning before failing. The quota settle now arms a per-model memo (`src/quota-memo.ts`) from the parsed `resetsIn` (only when the settle matched the agy signature shared by every known agy copy, so quoted or loose-shaped prose can never block the model for the quoted window), and a dispatch for a model with a live memo settles instantly with the identical retryable `quotaErrorMessage` wording before any agy spawn - pi's retry classification and provider failover are unchanged, the reset countdown stays truthful (recomputed from the remaining window), and the message appends "restart pi to force a fresh attempt" for the top-up/false-positive escape. A model switch is never blocked (third-party quota is per model), pending parks bypass the memo (their continuations must reach agy to resolve, or the park strands), and a notice without a reset clause arms nothing. A quota top-up that lifts the block before expiry stays blocked until expiry or restart (accepted: clearing on a later OK settle is unreachable, since live-memo turns never reach agy). [src/quota-memo.ts](src/quota-memo.ts), [src/provider.ts](src/provider.ts), [tests/quota-memo.test.ts](tests/quota-memo.test.ts), [tests/provider-quota.test.ts](tests/provider-quota.test.ts).
+
+## [1.23.1] - 2026-12-11
+
+### Fixed
+
+- Compaction, overflow recovery, and `/tree` branch summaries no longer fail with "Antigravity bridge: no live session in this process" when several pi sessions are live in one process (issue #60): pi's summarizers mint a fresh routing sessionId for the summary call, so the realm router matched no member and refused whenever more than one session was joined - single-session CLI worked only through the one-member fallback. The summarizer's AbortSignal, however, reaches `streamSimple` unchanged, so the router now resolves a claimed signal to the claiming member: `join()` hands out `claim(signal)` (a `WeakMap<AbortSignal, Member>`, self-expiring with pi's abort controllers, claims from left members ignored), the `session_before_compact` and a new `session_before_tree` handler claim the event's signal before the summary dispatches, and `#memberFor` checks the claim after the exact/prefix id loops and before the one-member fallback, so exact sessionId routing still wins and an unclaimed unmatched call keeps failing closed. Covers manual, threshold, overflow, and branch-summary paths without duplicating pi's compaction logic (retry, auth, and thinking level stay pi's). [src/runtime.ts](src/runtime.ts), [extensions/index.ts](extensions/index.ts), [tests/runtime.test.ts](tests/runtime.test.ts).
 
 ## [1.23.0] - 2026-12-11
 

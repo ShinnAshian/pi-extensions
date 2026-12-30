@@ -11,7 +11,7 @@ import {
 	mimeTypeForPath,
 	resolveDestinationPath,
 	selectImageDriverModel,
-} from "../src/image-tool.js";
+} from "../src/image-tool.ts";
 
 const tmpDirs: string[] = [];
 

@@ -2,10 +2,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import type { Message, Usage } from "@earendil-works/pi-ai";
-import { codemodeCatalog, codemodeNestedTools, type BridgeToolInfo } from "../src/bridge-catalog.js";
-import { buildCodemodeBridgeDescription } from "../src/codemode-description.js";
-import { buildCodemodePriorityNote, buildContextDigest, shouldRotateOnTranscriptShrink } from "../src/provider.js";
-import type { AgySession } from "../src/sessions.js";
+import { codemodeCatalog, codemodeNestedTools, type BridgeToolInfo } from "../src/bridge-catalog.ts";
+import { buildCodemodeBridgeDescription } from "../src/codemode-description.ts";
+import { buildCodemodePriorityNote, buildContextDigest, shouldRotateOnTranscriptShrink } from "../src/provider.ts";
+import type { AgySession } from "../src/sessions.ts";
 
 function zeroUsage(): Usage {
 	return {

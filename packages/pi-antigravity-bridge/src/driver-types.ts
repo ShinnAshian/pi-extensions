@@ -76,7 +76,7 @@ export interface DriverTurnRequest extends DriverProfile {
 	/** Overall turn cap in minutes (default 10). Fractional values are valid
 	 *  (tests use sub-minute caps). 0 disables the cap. */
 	timeoutMin?: number;
-	/** Stdout-inactivity cap in minutes (default 5). 0 disables the cap. */
+	/** Stdout-inactivity cap in minutes (default 10). 0 disables the cap. */
 	inactivityMin?: number;
 }
 
@@ -103,13 +103,14 @@ export type DriverActivity =
 			/** ACP only: the protocol toolCallId; pairs done/error with their start. */
 			toolCallId?: string;
 			output?: string;
+			exitCode?: number;
 			durationSeconds?: number;
 			/** ACP only: the server's native edit diff from `tool_call`
 			 *  content[] ({type:"diff", path, oldText?, newText}). Stream-json never
 			 *  sets it; the provider renders it without any git subprocess. */
 			diff?: { path: string; oldText?: string; newText: string };
 	  }
-	| { type: "tool_error"; stepId?: number; name: string; message: string; mcpServer?: string; toolCallId?: string }
+	| { type: "tool_error"; stepId?: number; name: string; args?: Record<string, unknown>; message: string; exitCode?: number; mcpServer?: string; toolCallId?: string; durationSeconds?: number }
 	| { type: "usage"; usage: AgyUsage }
 	/** Synthetic: injected by the provider when the MCP bridge receives a call
 	 *  (G9). Parks the turn: output is expected to stall while pi executes the
@@ -134,9 +135,12 @@ export interface TurnOutcome {
 	 *  ACP. A deadline kill or process exit before the result frame means the
 	 *  turn never committed. */
 	sawResult?: boolean;
-	/** Stream-json only: the turn ended via the overall/inactivity deadline
-	 *  guard (not a user abort, not a process crash). With sawResult false on
-	 *  a resumed conversation this marks the conversation as poisoned. */
+	/** The turn ended via the overall/inactivity deadline guard (not a user
+	 *  abort, not a process crash). Stream-json: with sawResult false on a
+	 *  resumed conversation this marks the conversation as poisoned. ACP sets
+	 *  "stall" only on a clean idle-stall cancel whose cancelled result arrived
+	 *  (issue #91); poisonedResume/silentDrop stay stream-json-only (they need
+	 *  sawResult/modelOutputSeen false, undefined on ACP). */
 	deadline?: "timeout" | "stall";
 	/** ACP provenance, populated in #settle from the turn flags (??=) so
 	 *  every path - failTurn, connection exit, abort - carries them. The
@@ -204,5 +208,40 @@ export interface TurnDriver {
 	kickIdle(): void;
 	set onTurnEnd(fn: ((outcome: TurnOutcome) => void) | undefined);
 	snapshot(): DriverSnapshot;
+	/** Optional in-place preemption of the active turn without recycling the
+	 *  underlying server process (ACP `session/cancel` with teardown fallback).
+	 *  Drivers without protocol cancellation omit this; callers fall back to
+	 *  `close("recycle", cause)`. */
+	preempt?(cause: string, opts?: { cancelTimeoutMs?: number }): Promise<void>;
 	close(reason: "recycle" | "shutdown", cause?: string): Promise<void>;
+}
+
+// 30s grace covers agy's post-notification turn close; 30m cap prevents a
+// huge timeout from disabling the stall guard indefinitely.
+const NOTIFICATION_GRACE_MS = 30_000;
+const MAX_NOTIFICATION_STRETCH_MS = 30 * 60_000;
+
+/** Stretch deadline (epoch ms) when a native `run_command` schedules a
+ *  `NotificationTimeoutSeconds` background wakeup, or undefined when the
+ *  tool args carry no positive notification window. */
+export function notificationStretchUntilMs(
+	args: Record<string, unknown>,
+	nowMs: number,
+): number | undefined {
+	const raw = args.NotificationTimeoutSeconds;
+	if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
+	const stretchMs = Math.min(raw * 1000 + NOTIFICATION_GRACE_MS, MAX_NOTIFICATION_STRETCH_MS);
+	return nowMs + stretchMs;
+}
+
+/** Effective idle timeout (ms), honoring any active notification stretch
+ *  deadline until it elapses, then decaying back to baseIdleMs. */
+export function effectiveIdleTimeoutMs(
+	baseIdleMs: number,
+	stretchUntilMs: number | undefined,
+	nowMs: number,
+): number {
+	if (baseIdleMs <= 0) return 0;
+	if (stretchUntilMs === undefined) return baseIdleMs;
+	return Math.max(baseIdleMs, stretchUntilMs - nowMs);
 }

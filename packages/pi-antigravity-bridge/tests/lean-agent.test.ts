@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { leanAgentBody, leanAgentMd, LEAN_AGENT_NAME, stageLeanAgentInHome } from "../src/lean-agent.js";
-import { stageAgyHome } from "../src/acp/home.js";
+import { leanAgentBody, leanAgentMd, LEAN_AGENT_NAME, stageLeanAgentInHome } from "../src/lean-agent.ts";
+import { stageAgyHome } from "../src/acp/home.ts";
 
 describe("lean-agent body", () => {
 	test("defaults catalog: lists the direct tools and the discovery pair", () => {
@@ -15,6 +15,7 @@ describe("lean-agent body", () => {
 			tools: [
 				{ name: "read" },
 				{ name: "bash" },
+				{ name: "powershell" },
 				{ name: "edit" },
 				{ name: "write" },
 				{ name: "grep" },
@@ -28,7 +29,7 @@ describe("lean-agent body", () => {
 		assert.match(body, /ToolName/);
 		assert.match(body, /Arguments/);
 		// Every authorized default is named; every default is callable by name.
-		for (const name of ["read", "bash", "edit", "write", "grep", "find", "ls"]) {
+		for (const name of ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]) {
 			assert.match(body, new RegExp(`\\b${name}\\b`));
 		}
 		assert.match(body, /bridge_tool_info/);
@@ -46,6 +47,7 @@ describe("lean-agent body", () => {
 		assert.match(body, /tools\.read/);
 		assert.match(body, /ALL_TOOLS/);
 		assert.match(body, /searchTools/);
+		assert.match(body, /return only what the answer needs/);
 		// No direct list when the defaults are not bridged.
 		assert.doesNotMatch(body, /Direct pi tools/);
 		assert.match(body, /bridge_tool_info/);
@@ -59,6 +61,20 @@ describe("lean-agent body", () => {
 		assert.match(body, /bridge_poll_result/);
 		assert.doesNotMatch(body, /Direct pi tools/);
 		assert.doesNotMatch(body, /tools\.read/);
+	});
+
+	test("teaches read_file for resources agy offloads to a file, scoped to offloaded resources (issue #89)", () => {
+		for (const body of [
+			leanAgentBody({ tools: [{ name: "read" }] }),
+			leanAgentBody({ codemodeDirect: true, tools: [{ name: "codemode", description: "CM" }] }),
+			leanAgentBody({ tools: [] }),
+		]) {
+			assert.match(body, /offloaded to a file:\/\/ link/);
+			assert.match(body, /call read_file with the local path \(without the file:\/\/ prefix\)/);
+			assert.match(body, /use read_file only for offloaded resources/);
+			assert.doesNotMatch(body, /your only tool is call_mcp_tool/);
+			assert.doesNotMatch(body, /Your only native tool is read_file/);
+		}
 	});
 
 	test("only lists defaults that are actually authorized", () => {
@@ -88,7 +104,7 @@ describe("lean-agent body", () => {
 });
 
 describe("lean-agent frontmatter", () => {
-	test("static shape: excludeDefaultComponents, no tools key, name-only mcpServers", () => {
+	test("static shape: excludeDefaultComponents, tools [read_file], name-only mcpServers", () => {
 		const md = leanAgentMd(LEAN_AGENT_NAME, "BODY TEXT");
 		assert.match(md, /^---\n/);
 		assert.match(md, /name: pi-bridge-lean\n/);
@@ -101,10 +117,16 @@ describe("lean-agent frontmatter", () => {
 		// url and credential header (probe-nameonly, agy 1.5.22).
 		assert.match(md, /mcpServers:\n\s+- name: pi-bridge\n/);
 		assert.doesNotMatch(md, /url/);
-		// Any tools key resurrects the default component set — must not exist
-		// at top level or nested (probe-decide, agy 1.5.22).
-		assert.doesNotMatch(md, /^tools:/m);
-		assert.doesNotMatch(md, /\n\s+tools:/);
+		// agy 1.6.4 (probe-lean-image): tools: [read_file] adds ONLY read_file so
+		// the model can open large images agy offloads to a file (issue #89); the
+		// default native toolset stays excluded.
+		const frontmatter = md.split("---\n")[1] ?? "";
+		assert.match(frontmatter, /\ntools: \[read_file\]\n/);
+		assert.doesNotMatch(frontmatter, /run_command|write_file|edit_file|search_web|invoke_subagent/);
+		assert.equal((frontmatter.match(/^tools:/gm) ?? []).length, 1, "one top-level tools key");
+		assert.doesNotMatch(frontmatter, /\n\s+tools:/, "no nested tools key under mcpServers");
+		assert.doesNotMatch(frontmatter, /pi tools only/);
+		assert.match(frontmatter, /description: "pi-bridge lean agent \(pi tools \+ read_file\)"/);
 		assert.match(md, /---\n\nBODY TEXT\n?$/);
 	});
 });

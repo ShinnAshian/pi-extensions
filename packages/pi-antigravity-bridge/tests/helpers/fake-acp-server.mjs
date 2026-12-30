@@ -12,6 +12,9 @@
 //   slow               prompt -> nothing, ever (deadline tests)
 //   load-replay        session/load -> full-text history replay pairs, then
 //                      prompt -> chunks "LIVE-1","LIVE-2" -> end_turn
+//   load-replay-rich   session/load -> replay with thought, tool call and result
+//   session-list       session/list -> saved session summaries
+//   elicitation        prompt -> elicitation/create, then echoes the answer
 //   auth-required      session/new -> -32000
 //   load-fails         session/load -> -32000 (driver must fall back to new)
 //   park               prompt -> chunk "P1", then after 2500ms "P2" + end_turn
@@ -61,6 +64,7 @@ let streaming = false;
 let cancellationIgnored = false;
 let promptCount = 0;
 let newSessionCount = 0;
+let configCalls = 0;
 const timers = [];
 
 // Mimic a slow signal handler: intercept SIGTERM and linger before dying, so
@@ -109,6 +113,7 @@ function logReq(obj) {
 	// the "driver should have probed session/cancel" assertion flake ~1-in-3.
 	if (logPath) fs.appendFileSync(logPath, JSON.stringify(obj) + "\n");
 }
+if (process.env.ACP_FAKE_LOG_ARGV === "1") logReq({ _argv: process.argv.slice(2) });
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -130,6 +135,19 @@ rl.on("close", () => {
 async function handle(msg) {
   const { id, method, params } = msg;
 
+  // Client response to our elicitation probe.
+  if (method === undefined && id === 700) {
+    logReq({ _elicitationResponse: msg.result });
+    const action = msg.result?.action ?? "missing";
+    const content = msg.result?.content ?? null;
+    notifyChunk(`ELICIT-${action}-${JSON.stringify(content)}`);
+    if (pendingPromptId !== null) {
+      result(pendingPromptId, { stopReason: "end_turn" });
+      pendingPromptId = null;
+    }
+    return;
+  }
+
   // Client response to our request_permission probe (permission scenarios).
   // permission: one request (id 100). permission-twice: a second, identical
   // request (id 101) after the first answer, for allow_always memory tests.
@@ -150,6 +168,29 @@ async function handle(msg) {
         params: {
           sessionId,
           toolCall: { toolCallId: "t2", kind: "edit", status: "pending", title: "Run create_file?" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "always", name: "Always allow", kind: "allow_always" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+      return;
+    }
+    if (scenario === "permission-different-input" && id === 100) {
+      send({
+        jsonrpc: "2.0",
+        id: 101,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: {
+            toolCallId: "t2",
+            kind: "edit",
+            status: "pending",
+            title: "Run create_file?",
+            rawInput: { path: "/b" },
+          },
           options: [
             { optionId: "allow", name: "Allow", kind: "allow_once" },
             { optionId: "always", name: "Always allow", kind: "allow_always" },
@@ -185,20 +226,26 @@ async function handle(msg) {
   }
 
   switch (method) {
-    case "initialize":
+    case "initialize": {
+      const hangOnceFile = process.env.ACP_FAKE_INIT_HANG_ONCE_FILE;
+      if (hangOnceFile && !fs.existsSync(hangOnceFile)) {
+        fs.writeFileSync(hangOnceFile, String(process.pid));
+        return; // hang first spawn's initialize; subsequent spawns proceed normally
+      }
       result(id, {
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: true,
           promptCapabilities: { image: true, audio: true, embeddedContext: true },
           mcpCapabilities: { http: true, sse: true },
-          sessionCapabilities: { list: {}, resume: {} },
+          sessionCapabilities: { list: {}, resume: {}, fork: {} },
           auth: { logout: {} },
         },
         authMethods: [],
         agentInfo: { name: "fake-acp", title: "Fake ACP", version: "fake-1" },
       });
       return;
+    }
 
     case "authenticate":
       result(id, {});
@@ -218,11 +265,52 @@ async function handle(msg) {
         error(id, -32000, "Authentication required", { message: "run /agy auth-manual" });
         return;
       }
+      if (scenario === "session-new-fail-once" && process.env.ACP_FAKE_MARKER) {
+        if (!fs.existsSync(process.env.ACP_FAKE_MARKER)) {
+          fs.writeFileSync(process.env.ACP_FAKE_MARKER, "1");
+          error(id, -32000, "session/new unavailable offline");
+          return;
+        }
+      }
       result(id, {
         sessionId,
         modes: { currentModeId: "default", availableModes: [] },
         models: { availableModels: [], currentModelId: "fake-model" },
         configOptions: [],
+      });
+      return;
+
+    case "session/list":
+      if (scenario === "session-list-fails") {
+        error(id, -32601, "Method not found");
+        return;
+      }
+      if (scenario === "session-list-paged") {
+        const cursor = typeof params?.cursor === "string" ? params.cursor : "";
+        if (!cursor) {
+          result(id, {
+            sessions: [
+              { sessionId: "saved-session-old", cwd: params?.cwd ?? "/tmp", title: "Older", updatedAt: "2026-12-19T10:00:00Z" },
+            ],
+            nextCursor: "page-2",
+          });
+        } else if (cursor === "page-2") {
+          result(id, {
+            sessions: [
+              { sessionId: "saved-session-new", cwd: params?.cwd ?? "/tmp", title: "Newer", updatedAt: "2026-12-21T10:00:00Z" },
+              { sessionId: "saved-session-old", cwd: params?.cwd ?? "/tmp", title: "Duplicate", updatedAt: "2026-12-18T10:00:00Z" },
+            ],
+          });
+        } else {
+          result(id, { sessions: [] });
+        }
+        return;
+      }
+      result(id, {
+        sessions: [
+          { sessionId: "saved-session-0001", cwd: params?.cwd ?? "/tmp", title: "Saved Session", updatedAt: "2026-12-20T10:00:00Z" },
+          { sessionId: "saved-session-0002", cwd: params?.cwd ?? "/tmp" },
+        ],
       });
       return;
 
@@ -238,6 +326,28 @@ async function handle(msg) {
         });
         notifyChunk("OLD REPLY FULL TEXT");
       }
+      if (scenario === "load-replay-rich") {
+        const sid = typeof params?.sessionId === "string" ? params.sessionId : sessionId;
+        const replay = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update } });
+        replay({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } });
+        replay({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
+        replay({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "checking" } });
+        replay({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-1",
+          title: "Run read_file?",
+          kind: "read",
+          status: "pending",
+          rawInput: { path: "/tmp/a" },
+        });
+        replay({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-1",
+          status: "completed",
+          rawOutput: "file body",
+        });
+        replay({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
+      }
       if (scenario === "load-fails" || scenario === "reuse-retry-dead") {
         error(id, -32000, "unknown session");
         return;
@@ -245,7 +355,30 @@ async function handle(msg) {
       result(id, { configOptions: [] });
       return;
 
+    case "session/fork":
+      if (scenario === "fork-fails") {
+        error(id, -32000, "fork failed");
+        return;
+      }
+      if (scenario === "fork-hang") {
+        return;
+      }
+      result(id, { sessionId: `forked-${params?.sessionId ?? sessionId}` });
+      return;
+
     case "session/set_config_option":
+      if (params?.configId === "model") configCalls += 1;
+      if (scenario === "config-fail-once" && process.env.ACP_FAKE_MARKER) {
+        if (!fs.existsSync(process.env.ACP_FAKE_MARKER)) {
+          fs.writeFileSync(process.env.ACP_FAKE_MARKER, "1");
+          error(id, -32000, "config unavailable offline");
+          return;
+        }
+      }
+      if (scenario === "config-fail-second-turn" && configCalls >= 2) {
+        error(id, -32000, "config unavailable offline");
+        return;
+      }
       result(id, {
         configOptions: [
           { id: params.configId, currentValue: params.value, options: [], type: "select", name: params.configId, category: params.configId },
@@ -263,6 +396,29 @@ async function handle(msg) {
         notifyChunk("This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.");
         result(id, { stopReason: "end_turn" });
         pendingPromptId = null;
+        return;
+      }
+      if (scenario === "elicitation" || scenario === "elicitation-mismatch" || scenario === "elicitation-then-die") {
+        send({
+          jsonrpc: "2.0",
+          id: 700,
+          method: "elicitation/create",
+          params: {
+            sessionId: scenario === "elicitation-mismatch" ? "wrong-session" : sessionId,
+            mode: "form",
+            message: "Pick a color",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                color: { type: "string", enum: ["red", "blue"], title: "Color" },
+              },
+              required: ["color"],
+            },
+          },
+        });
+        if (scenario === "elicitation-then-die") {
+          setTimeout(() => process.exit(0), 50);
+        }
         return;
       }
       if (scenario === "tool-diff") {
@@ -353,6 +509,42 @@ async function handle(msg) {
         streaming = false;
         return;
       }
+      if (scenario === "tool-fail-rekey") {
+        // The approved call fails under a different id; the driver must adopt
+        // the sole pending entry to keep the command, exit code, and duration.
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              toolCallId: "fake-session-0001:20",
+              title: "Run run_command?",
+              kind: "execute",
+              status: "pending",
+              rawInput: { CommandLine: "boom-cmd" },
+              sessionUpdate: "tool_call",
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              toolCallId: "fake-session-0001:21",
+              status: "failed",
+              rawOutput: { output: "Command exited with code 1.\n\nCommand output:\nboom\n", exit_code: 1 },
+              sessionUpdate: "tool_call_update",
+            },
+          },
+        });
+        result(id, { stopReason: "stop" });
+        pendingPromptId = null;
+        streaming = false;
+        return;
+      }
       if (scenario === "bridge-tool-fail-silent") {
         // A pi-bridge MCP tool fails; not a native failure, so the
         // silent-failure note must not fire.
@@ -412,14 +604,20 @@ async function handle(msg) {
         streaming = false;
         return;
       }
-      if (scenario === "permission" || scenario === "permission-twice" || scenario === "permission-late" || scenario === "permission-cancel") {
+      if (scenario === "permission" || scenario === "permission-twice" || scenario === "permission-different-input" || scenario === "permission-late" || scenario === "permission-cancel") {
         send({
           jsonrpc: "2.0",
           id: 100,
           method: "session/request_permission",
           params: {
             sessionId,
-            toolCall: { toolCallId: "t1", kind: "edit", status: "pending", title: "Run create_file?" },
+            toolCall: {
+              toolCallId: "t1",
+              kind: "edit",
+              status: "pending",
+              title: "Run create_file?",
+              ...(scenario === "permission-different-input" ? { rawInput: { path: "/a" } } : {}),
+            },
             options: [
               { optionId: "allow", name: "Allow", kind: "allow_once" },
               { optionId: "always", name: "Always allow", kind: "allow_always" },
@@ -470,7 +668,11 @@ async function handle(msg) {
         return;
       }
       if (pendingPromptId !== null) {
-        result(pendingPromptId, { stopReason: "cancelled" });
+        if (scenario === "cancel-error") {
+          error(pendingPromptId, -32000, "cancel failed");
+        } else {
+          result(pendingPromptId, { stopReason: "cancelled" });
+        }
         pendingPromptId = null;
       }
       if (id !== undefined && id !== null) result(id, {});
@@ -489,7 +691,21 @@ async function streamPrompt() {
   if (streaming) return;
   streaming = true;
   promptCount += 1;
-  if (scenario === "slow") return; // never emits, never completes
+  if (scenario === "slow" || scenario === "cancel-error") return; // never emits, never completes
+  if (scenario === "queue") {
+    if (promptCount === 1) {
+      await sleep(300);
+      notifyChunk("A-DONE");
+    } else {
+      notifyChunk(`C-DONE-${promptCount}`);
+    }
+    if (pendingPromptId !== null) {
+      result(pendingPromptId, { stopReason: "end_turn" });
+      pendingPromptId = null;
+    }
+    streaming = false;
+    return;
+  }
   if (scenario === "cancel") {
     notifyChunk("C1");
     const t = setInterval(() => {

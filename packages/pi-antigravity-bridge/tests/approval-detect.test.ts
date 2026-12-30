@@ -11,8 +11,8 @@ import { test } from "vitest";
 import {
 	detectPermissionGateExtensions,
 	resolveGateMode,
-} from "../src/approval-detect.js";
-import { loadConfig } from "../src/config.js";
+} from "../src/approval-detect.ts";
+import { loadConfig, saveConfig } from "../src/config.ts";
 
 function tmpHome() {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "agy-detect-"));
@@ -25,6 +25,28 @@ test("detects a known permission package from pi settings (npm: specifier)", () 
 	fs.writeFileSync(
 		settings,
 		JSON.stringify({ packages: ["npm:@gotgenes/pi-permission-system@31.1.2", "npm:@some/other@1.0.0"] }),
+	);
+	const hits = detectPermissionGateExtensions({ home, cwd: home, agentDir: path.join(home, ".pi", "agent"), settingsFiles: [settings] });
+	assert.equal(hits.length, 1);
+	assert.equal(hits[0].name, "@gotgenes/pi-permission-system");
+	assert.match(hits[0].evidence, /^settings:/);
+	fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("detects a known permission package from object-form packages entries in pi settings", () => {
+	const home = tmpHome();
+	const settings = path.join(home, ".pi", "agent", "settings.json");
+	fs.mkdirSync(path.dirname(settings), { recursive: true });
+	fs.writeFileSync(
+		settings,
+		JSON.stringify({
+			packages: [
+				null,
+				{ source: 123 },
+				{ source: "npm:@some/other@1.0.0", extensions: ["index.ts"] },
+				{ source: "npm:@gotgenes/pi-permission-system@31.1.2", extensions: ["extensions/index.ts"] },
+			],
+		}),
 	);
 	const hits = detectPermissionGateExtensions({ home, cwd: home, agentDir: path.join(home, ".pi", "agent"), settingsFiles: [settings] });
 	assert.equal(hits.length, 1);
@@ -161,21 +183,34 @@ test("config parses approvals block and env overrides", () => {
 		JSON.stringify({ approvals: { gateMode: "shadow", mode: "allow" } }),
 	);
 	const fromFile = loadConfig(configPath);
-	assert.deepEqual(fromFile.approvals, { gateMode: "shadow", mode: "allow" });
+	assert.deepEqual(fromFile.approvals, { gateMode: "shadow", mode: "allow", gateTools: "changes" });
 
 	process.env.AGY_APPROVALS = "off";
 	process.env.AGY_APPROVALS_MODE = "deny";
+	process.env.AGY_APPROVALS_GATE_TOOLS = "all";
 	const fromEnv = loadConfig(configPath);
-	assert.deepEqual(fromEnv.approvals, { gateMode: "off", mode: "deny" });
+	assert.deepEqual(fromEnv.approvals, { gateMode: "off", mode: "deny", gateTools: "all" });
 	delete process.env.AGY_APPROVALS;
 	delete process.env.AGY_APPROVALS_MODE;
+	delete process.env.AGY_APPROVALS_GATE_TOOLS;
 
-	// garbage falls back to defaults (auto/ask)
-	fs.writeFileSync(configPath, JSON.stringify({ approvals: { gateMode: "sometimes", mode: "maybe" } }));
+	// garbage falls back to defaults (auto/ask/changes)
+	fs.writeFileSync(configPath, JSON.stringify({ approvals: { gateMode: "sometimes", mode: "maybe", gateTools: "every" } }));
 	const fromGarbage = loadConfig(configPath);
-	assert.deepEqual(fromGarbage.approvals, { gateMode: "auto", mode: "ask" });
+	assert.deepEqual(fromGarbage.approvals, { gateMode: "auto", mode: "ask", gateTools: "changes" });
+	assert.ok(
+		(fromGarbage.parseWarnings ?? []).some((w) => w.includes("approvals.gateTools")),
+		"a bad gateTools value must warn instead of silently staying on changes",
+	);
 
 	const defaults = loadConfig(path.join(home, "missing.json"));
-	assert.deepEqual(defaults.approvals, { gateMode: "auto", mode: "ask" });
+	assert.deepEqual(defaults.approvals, { gateMode: "auto", mode: "ask", gateTools: "changes" });
+
+	// saveConfig round-trip keeps gateTools (issue #79): an unrelated save
+	// must not drop it back to changes.
+	fs.writeFileSync(configPath, JSON.stringify({ approvals: { gateMode: "dedicated", mode: "ask", gateTools: "all" } }));
+	saveConfig({ askTool: false }, configPath);
+	const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as { approvals: Record<string, unknown> };
+	assert.equal(raw.approvals.gateTools, "all");
 	fs.rmSync(home, { recursive: true, force: true });
 });
