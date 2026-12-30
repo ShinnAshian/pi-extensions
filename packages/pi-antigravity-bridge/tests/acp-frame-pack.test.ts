@@ -66,9 +66,14 @@ const imageMessage = (image: { data: string; mimeType: string }, ts: number): Me
 	({ role: "user", content: [{ type: "image", data: image.data, mimeType: image.mimeType }], timestamp: ts }) as Message;
 
 describe("buildPromptBlocks", () => {
-	it("puts the request first for a history replay and last otherwise", () => {
+	it("puts the request first for history replays and context digests, and last otherwise", () => {
 		expect(buildPromptBlocks("ask", [], { uri: "urn:pi-bridge:history:v1", text: "H" }).map((b) => b.type)).toEqual(["text", "resource"]);
-		expect(buildPromptBlocks("ask", [], { uri: "urn:pi-bridge:context-digest/1", text: "D" }).map((b) => b.type)).toEqual(["resource", "text"]);
+		expect(buildPromptBlocks("ask", [], { uri: "urn:pi-bridge:context-digest", text: "D" }).map((b) => b.type)).toEqual(["text", "resource"]);
+		expect(buildPromptBlocks("ask", [], { uri: "urn:pi-bridge:context-digest/1", text: "D" }).map((b) => b.type)).toEqual(["text", "resource"]);
+		expect(buildPromptBlocks("ask", [], { uri: "urn:pi-bridge:context-digest/fresh/181", text: "D" }).map((b) => b.type)).toEqual(["text", "resource"]);
+		expect(buildPromptBlocks("ask", [{ data: "aGk=", mimeType: "image/png" }], { uri: "urn:pi-bridge:context-digest/181", text: "D" }).map((b) => b.type)).toEqual(["image", "text", "resource"]);
+		expect(buildPromptBlocks("ask", [], { uri: "urn:pi-bridge:context-digest-other", text: "X" }).map((b) => b.type)).toEqual(["resource", "text"]);
+		expect(buildPromptBlocks("ask", [], { uri: "urn:x", text: "X" }).map((b) => b.type)).toEqual(["resource", "text"]);
 		expect(buildPromptBlocks("ask", [{ data: "aGk=", mimeType: "image/png" }]).map((b) => b.type)).toEqual(["image", "text"]);
 	});
 

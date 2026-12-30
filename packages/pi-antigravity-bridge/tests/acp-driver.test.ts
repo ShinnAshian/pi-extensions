@@ -764,7 +764,7 @@ describe("acp/driver timers", () => {
 		run.cleanup();
 	});
 
-	test("contextBlock rides as an embeddedContext resource block before the text", async () => {
+	test("contextBlock rides as an embeddedContext resource block after the live request for digests", async () => {
 		const run = await runDriver("happy", {
 			prompt: "What is the digest?",
 			contextBlock: {
@@ -779,10 +779,10 @@ describe("acp/driver timers", () => {
 			params: { prompt: Array<Record<string, unknown>> };
 		};
 		assert.ok(promptReq, "session/prompt in the request log");
-		// Resource block sits between any images and the text question.
+		// Digest resource sits after the live request so engine tail-truncation never drops the prompt.
 		const kinds = promptReq.params.prompt.map((b) => b.type);
-		assert.deepEqual(kinds, ["resource", "text"]);
-		const resource = promptReq.params.prompt[0] as {
+		assert.deepEqual(kinds, ["text", "resource"]);
+		const resource = promptReq.params.prompt[1] as {
 			resource: { uri: string; mimeType: string; text: string };
 		};
 		assert.equal(resource.resource.uri, "urn:pi-bridge:context-digest");
@@ -812,19 +812,27 @@ describe("acp/driver timers", () => {
 		}
 	});
 
-	test("digest context blocks keep the question after the resource", async () => {
-		const run = await tracked("happy", {
-			prompt: "Reply with exactly DIGEST-ORDER-1.",
-			contextBlock: { uri: "urn:pi-bridge:context-digest/3", title: "digest", text: "digest body" },
-		});
-		try {
-			assert.equal((await run.handle.outcome).status, "OK");
-			const request = sentRequests(run._logPath).find((r) => r.method === "session/prompt") as {
-				params: { prompt: Array<Record<string, unknown>> };
-			};
-			assert.deepEqual(request.params.prompt.map((block) => block.type), ["resource", "text"]);
-		} finally {
-			run.cleanup();
+	test("digest context blocks send the live request ahead of the resource", async () => {
+		for (const uri of ["urn:pi-bridge:context-digest/3", "urn:pi-bridge:context-digest/fresh/181"]) {
+			const text = "Reply with exactly DIGEST-ORDER-1.";
+			const run = await tracked("happy", {
+				prompt: text,
+				contextBlock: { uri, title: "digest", text: "digest body" },
+			});
+			try {
+				assert.equal((await run.handle.outcome).status, "OK");
+				const request = sentRequests(run._logPath).find((r) => r.method === "session/prompt") as {
+					params: { prompt: Array<Record<string, unknown>> };
+				};
+				assert.deepEqual(request.params.prompt.map((block) => block.type), ["text", "resource"]);
+				assert.deepEqual(request.params.prompt[0], { type: "text", text });
+				assert.deepEqual(request.params.prompt[1], {
+					type: "resource",
+					resource: { uri, mimeType: "text/markdown", text: "digest body" },
+				});
+			} finally {
+				run.cleanup();
+			}
 		}
 	});
 

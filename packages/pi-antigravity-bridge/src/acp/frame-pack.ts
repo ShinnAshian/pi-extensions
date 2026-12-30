@@ -12,6 +12,7 @@ import { buildImageNote, stageContentAddressedImage } from "../prompt-images.js"
 import type { StagedImageRef } from "../history-projection.js";
 
 export const HISTORY_URI = "urn:pi-bridge:history:v1";
+export const CONTEXT_DIGEST_URI_PREFIX = "urn:pi-bridge:context-digest";
 
 // The engine ACCEPTS outbound frames past ~3.8MiB but silently truncates the
 // resource there (probe-acp-frame 2026-11-24: "truncated at 4002908 bytes"
@@ -58,16 +59,21 @@ export interface PackedPromptFrame {
 	omitted: number;
 }
 
-/** session/prompt content blocks. Two orders: a history replay ships the
- *  request FIRST (a trailing request after a megabyte resource was received by
- *  the engine but lost by the model, issue #44); everything else keeps the
- *  question last because it refers to everything before it. */
+/** session/prompt content blocks. Two orders: history replays and context
+ *  digests ship the request FIRST (a trailing request after a large resource
+ *  was truncated/lost before reaching the model, issue #44 & handoff:"full"
+ *  digests); other resources keep the question last because it refers to
+ *  everything before it. */
 export function buildPromptBlocks(
 	text: string,
 	images: readonly PromptImage[] = [],
 	contextBlock?: PromptContextBlock,
 ): Array<Record<string, unknown>> {
-	const requestFirst = contextBlock?.uri === HISTORY_URI;
+	const uri = contextBlock?.uri;
+	const requestFirst =
+		uri === HISTORY_URI ||
+		uri === CONTEXT_DIGEST_URI_PREFIX ||
+		Boolean(uri?.startsWith(`${CONTEXT_DIGEST_URI_PREFIX}/`));
 	const requestBlock: Record<string, unknown> = { type: "text", text };
 	const blocks: Array<Record<string, unknown>> = images.map((image) => ({
 		type: "image",
